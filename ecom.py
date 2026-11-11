@@ -531,7 +531,7 @@ async def send_email(to: list, subject: str, body: str) -> int:
             await asyncio.to_thread(_gmail_send, msg)
             return len(to)
         except Exception as e:
-            problems.append(f"Gmail: {type(e).__name__}")
+            problems.append(f"Gmail: {type(e).__name__} {e}")
     try:
         import mail as _mail
         if _mail.ses_ready():
@@ -541,7 +541,7 @@ async def send_email(to: list, subject: str, body: str) -> int:
                 await _mail.ses_send_raw(msg.as_bytes(), t)
             return len(to)
     except Exception as e:
-        problems.append(f"SES: {type(e).__name__}")
+        problems.append(f"SES: {type(e).__name__} {e}")
     _ctx["logger"].error("Daily email not sent: %s", "; ".join(problems) or "no sender set up")
     return 0
 
