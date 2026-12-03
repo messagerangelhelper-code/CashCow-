@@ -244,10 +244,19 @@ def grade_lead(name: str, email: str, message: str, phone: str, company: str, sc
 GRADE_TAGS = {"Hot": "🔥 HOT", "Warm": "WARM", "Cold": "Cold (low priority)", "Unscreened": "New"}
 
 
+def _ses_ok():
+    try:
+        import mail as _mail
+        return bool(_mail.ses_ready())
+    except Exception:
+        return False
+
+
 def _gmail_send(msg):
     """Gmail over SSL (465); if Gmail closes that connection, try STARTTLS (587), then Amazon SES."""
     last = None
-    for attempt in ("ssl", "starttls"):
+    # No Gmail app password on Render: skip Gmail and go straight to Amazon SES.
+    for attempt in (("ssl", "starttls") if LEAD_GMAIL_APP_PASSWORD else ()):
         try:
             if attempt == "ssl":
                 with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=15) as smtp:
@@ -279,7 +288,7 @@ def _gmail_send(msg):
 
 def send_lead_email(name: str, email: str, message: str, source: str = "hire", phone: str = "", topic: str = "",
                     company: str = "", screen: dict = None, graded: tuple = None):
-    if not LEAD_GMAIL_ADDRESS or not LEAD_GMAIL_APP_PASSWORD:
+    if not LEAD_NOTIFY_TO or not (LEAD_GMAIL_APP_PASSWORD or _ses_ok()):
         raise RuntimeError("Lead email isn't configured yet.")
 
     where = LEAD_SOURCES.get(source, LEAD_SOURCES["hire"])
@@ -403,10 +412,12 @@ async def submit_lead(payload: LeadRequest, request: Request):
         await asyncio.to_thread(send_lead_email, name, email, message, source=source, phone=phone, topic=topic,
                                 company=company, screen=screen, graded=graded)
     except RuntimeError:
-        logger.error("Lead email NOT sent: LEAD_GMAIL_ADDRESS / LEAD_GMAIL_APP_PASSWORD missing from the environment.")
+        logger.error("Lead email NOT sent: no Gmail app password and Amazon SES isn't ready.")
         return {"success": False, "error": "Lead email isn't configured yet."}
     except Exception as e:
         logger.error("Lead email NOT sent: %s: %s", type(e).__name__, e)
+        short = {"hire": "Hire Me page", "chat": "website chat", "allaccess": "All Access sign-up"}.get(source, source)
+        asyncio.create_task(lead_alert(name or "a website visitor", phone or email, message, short))
         return {"success": False, "error": "Could not send that right now — please try again."}
 
     short = {"hire": "Hire Me page", "chat": "website chat", "allaccess": "All Access sign-up"}.get(source, source)
@@ -1929,7 +1940,7 @@ async def _member_emails(user_ids: list) -> list:
 
 
 def _send_circle_email(to: list, subject: str, body: str):
-    if not to or not LEAD_GMAIL_ADDRESS or not LEAD_GMAIL_APP_PASSWORD:
+    if not to or not LEAD_GMAIL_ADDRESS or not (LEAD_GMAIL_APP_PASSWORD or _ses_ok()):
         return 0
     msg = EmailMessage()
     msg["Subject"] = subject
