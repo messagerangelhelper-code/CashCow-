@@ -324,12 +324,12 @@ def send_lead_email(name: str, email: str, message: str, source: str = "hire", p
 # Render settings:
 #   TWILIO_ACCOUNT_SID   your Twilio Account SID (starts with AC); TWILIO_AUTH_TOKEN is already set
 #   LEAD_ALERT_TO        your cell number, like +12145551234
-#   LEAD_ALERT_FROM      the Twilio number that calls or texts you (default +19452126167)
+#   LEAD_ALERT_FROM      the Twilio number that calls or texts you (default +19457775177)
 #   LEAD_ALERT_MODE      call (default), sms (after A2P 10DLC texting registration is approved), both, or off
 #   LEAD_ALERT_QUIET     hours with no calls, like 22-7 (default: 10 PM to 7 AM Central); texts and emails still go out
 TWILIO_ACCOUNT_SID = os.environ.get("TWILIO_ACCOUNT_SID", "").strip()
 LEAD_ALERT_TO = re.sub(r"[^0-9+]", "", os.environ.get("LEAD_ALERT_TO", ""))
-LEAD_ALERT_FROM = re.sub(r"[^0-9+]", "", os.environ.get("LEAD_ALERT_FROM", "") or "+19452126167")
+LEAD_ALERT_FROM = re.sub(r"[^0-9+]", "", os.environ.get("LEAD_ALERT_FROM", "") or "+19457775177")
 LEAD_ALERT_MODE = (os.environ.get("LEAD_ALERT_MODE", "") or "call").strip().lower()
 LEAD_ALERT_QUIET = (os.environ.get("LEAD_ALERT_QUIET", "") or "22-7").strip()
 _last_alert_call = {"t": 0.0}
