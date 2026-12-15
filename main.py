@@ -829,8 +829,15 @@ IR_STRIPE_KEY = os.environ.get("IR_STRIPE_KEY", "")
 IR_APP_URL = "https://integrity-records-app.onrender.com"
 _IR_TAKES = ["Take 4", "Take 6", "Take 8", "Take 9", "Take 10", "Take 11", "Take 13", "Original"]
 IR_CATALOG = {f"rt-{i}": (f"Truly Amazing ringtone ({t})", 200) for i, t in enumerate(_IR_TAKES)}
-IR_CATALOG["ebook-contract"] = ("What to Look Out For Before Signing a Music Contract (ebook)", 899)
-IR_CATALOG["planner-daily"] = ("Daily Planner for the Working Artist", 1299)
+IR_CATALOG["ebook-contract"] = ("What You Need to Understand Before Signing a Music Contract (ebook)", 899)
+IR_CATALOG["planner-daily"] = ("Daily Planner for the Working Artist (ebook)", 1299)
+# Paid downloads, kept on the server (not public). Missing file = "coming soon".
+IR_FILES = {
+    "ebook-contract": ("ir_files/what-you-need-to-understand-before-signing-a-music-contract.pdf",
+                       "What You Need to Understand Before Signing a Music Contract.pdf"),
+    "planner-daily": ("ir_files/daily-planner-for-the-working-artist.pdf",
+                      "Daily Planner for the Working Artist.pdf"),
+}
 
 
 @app.post("/api/ir/checkout")
@@ -887,6 +894,27 @@ async def ir_verify(session_id: str, request: Request):
         return {"paid": False, "items": []}
     items = [i for i in (md.get("items") or "").split(",") if i in IR_CATALOG]
     return {"paid": True, "items": items}
+
+
+@app.get("/api/ir/download")
+async def ir_download(session_id: str, item: str, request: Request):
+    """Sends a paid ebook, only for a checkout session that paid for it."""
+    from fastapi.responses import FileResponse
+    check_rate_limit(request)
+    if item not in IR_FILES or not IR_STRIPE_KEY or not session_id.startswith("cs_"):
+        raise HTTPException(status_code=404, detail="Not found.")
+    try:
+        s = stripe.checkout.Session.retrieve(session_id, api_key=IR_STRIPE_KEY)
+    except stripe.error.StripeError:
+        raise HTTPException(status_code=404, detail="Not found.")
+    md = s.get("metadata") or {}
+    if md.get("app") != "integrity-records" or s.get("payment_status") != "paid" or item not in (md.get("items") or "").split(","):
+        raise HTTPException(status_code=403, detail="That download isn't part of this purchase.")
+    path, name = IR_FILES[item]
+    full = os.path.join(os.path.dirname(os.path.abspath(__file__)), path)
+    if not os.path.exists(full):
+        raise HTTPException(status_code=404, detail="This download is almost ready. Please check back soon.")
+    return FileResponse(full, media_type="application/pdf", filename=name)
 
 
 @app.get("/api/verify-session")
