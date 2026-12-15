@@ -37,6 +37,7 @@ ALLOWED_ORIGINS = [
     "https://cashcow-mail.onrender.com",                # CashCow Mail dashboard (admins only)
     "https://scamshield-email-guard.onrender.com",      # ScamShield Email Guard (part of ScamShield Premium)
     "https://cashcow-ecommerce.onrender.com",           # CashCow eCommerce control dashboard (admins only)
+    "https://integrity-records-app.onrender.com",       # Integrity Records app (ringtone checkout)
 ]
 
 app.add_middleware(
@@ -816,6 +817,76 @@ async def create_checkout_session(payload: CheckoutRequest, request: Request):
         raise HTTPException(status_code=400, detail=str(e))
 
     return {"url": session.url}
+
+
+# ---------------------------------------------------------------------------
+# Integrity Records app: one-time purchases (ringtones, ebook, planner).
+# Prices live here on the server, so the browser can't change them.
+# IR_STRIPE_KEY is its own key: a Stripe *test* key while testing, the live
+# key once it's approved. Without it, checkout is switched off.
+# ---------------------------------------------------------------------------
+IR_STRIPE_KEY = os.environ.get("IR_STRIPE_KEY", "")
+IR_APP_URL = "https://integrity-records-app.onrender.com"
+_IR_TAKES = ["Take 4", "Take 6", "Take 8", "Take 9", "Take 10", "Take 11", "Take 13", "Original"]
+IR_CATALOG = {f"rt-{i}": (f"Truly Amazing ringtone ({t})", 200) for i, t in enumerate(_IR_TAKES)}
+IR_CATALOG["ebook-contract"] = ("What to Look Out For Before Signing a Music Contract (ebook)", 899)
+IR_CATALOG["planner-daily"] = ("Daily Planner for the Working Artist", 1299)
+
+
+@app.post("/api/ir/checkout")
+async def ir_checkout(request: Request):
+    check_rate_limit(request)
+    if not IR_STRIPE_KEY:
+        raise HTTPException(status_code=503, detail="Checkout isn't switched on yet.")
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Bad request.")
+    ids = []
+    for item in (body.get("items") or [])[:20]:
+        iid = str((item or {}).get("id", ""))
+        if iid.startswith("sub-"):
+            raise HTTPException(status_code=400, detail="Subscriptions aren't available yet. Remove it from your cart to buy the rest.")
+        if iid not in IR_CATALOG:
+            raise HTTPException(status_code=400, detail="Something in your cart isn't for sale.")
+        if iid not in ids:
+            ids.append(iid)
+    if not ids:
+        raise HTTPException(status_code=400, detail="Your cart is empty.")
+    line_items = [{
+        "price_data": {"currency": "usd", "product_data": {"name": IR_CATALOG[i][0]}, "unit_amount": IR_CATALOG[i][1]},
+        "quantity": 1,
+    } for i in ids]
+    try:
+        session = stripe.checkout.Session.create(
+            api_key=IR_STRIPE_KEY,
+            mode="payment",
+            line_items=line_items,
+            success_url=f"{IR_APP_URL}/?ir_session={{CHECKOUT_SESSION_ID}}",
+            cancel_url=f"{IR_APP_URL}/",
+            metadata={"app": "integrity-records", "items": ",".join(ids)},
+        )
+    except stripe.error.StripeError as e:
+        logger.error("Integrity Records checkout failed: %s", e)
+        raise HTTPException(status_code=400, detail="Couldn't start checkout. Please try again.")
+    return {"url": session.url}
+
+
+@app.get("/api/ir/verify")
+async def ir_verify(session_id: str, request: Request):
+    """After Stripe checkout: says which items were paid for, nothing about the buyer."""
+    check_rate_limit(request)
+    if not IR_STRIPE_KEY or not session_id.startswith("cs_"):
+        return {"paid": False, "items": []}
+    try:
+        s = stripe.checkout.Session.retrieve(session_id, api_key=IR_STRIPE_KEY)
+    except stripe.error.StripeError:
+        return {"paid": False, "items": []}
+    md = s.get("metadata") or {}
+    if md.get("app") != "integrity-records" or s.get("payment_status") != "paid":
+        return {"paid": False, "items": []}
+    items = [i for i in (md.get("items") or "").split(",") if i in IR_CATALOG]
+    return {"paid": True, "items": items}
 
 
 @app.get("/api/verify-session")
