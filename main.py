@@ -910,6 +910,9 @@ async def ir_download(session_id: str, item: str, request: Request):
     md = s.get("metadata") or {}
     if md.get("app") != "integrity-records" or s.get("payment_status") != "paid" or item not in (md.get("items") or "").split(","):
         raise HTTPException(status_code=403, detail="That download isn't part of this purchase.")
+    # Download links work for 7 days after purchase.
+    if time.time() - int(s.get("created") or 0) > 7 * 86400:
+        raise HTTPException(status_code=403, detail="This download link expired 7 days after purchase. Contact Integrity Records and we'll send you a fresh one.")
     path, name = IR_FILES[item]
     full = os.path.join(os.path.dirname(os.path.abspath(__file__)), path)
     if not os.path.exists(full):
