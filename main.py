@@ -913,7 +913,22 @@ async def ir_download(session_id: str, item: str, request: Request):
     path, name = IR_FILES[item]
     full = os.path.join(os.path.dirname(os.path.abspath(__file__)), path)
     if not os.path.exists(full):
-        raise HTTPException(status_code=404, detail="This download is almost ready. Please check back soon.")
+        # Not in the repo yet: fetch it once from a private Dropbox link kept in Render's settings.
+        remote = os.environ.get("IR_CONTRACT_PDF_URL", "") if item == "ebook-contract" else ""
+        if not remote:
+            raise HTTPException(status_code=404, detail="This download is almost ready. Please check back soon.")
+        remote = remote.replace("dl=0", "dl=1")
+        try:
+            async with httpx.AsyncClient(follow_redirects=True, timeout=30) as client:
+                r = await client.get(remote)
+            if r.status_code != 200 or not r.content.startswith(b"%PDF"):
+                raise ValueError(f"status {r.status_code}")
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            with open(full, "wb") as f:
+                f.write(r.content)
+        except Exception as e:
+            logger.error("Integrity Records ebook fetch failed: %s", e)
+            raise HTTPException(status_code=503, detail="This download is almost ready. Please check back soon.")
     return FileResponse(full, media_type="application/pdf", filename=name)
 
 
