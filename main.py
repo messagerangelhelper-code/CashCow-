@@ -941,7 +941,41 @@ async def ir_download(session_id: str, item: str, request: Request):
         os.makedirs(os.path.dirname(full), exist_ok=True)
         with open(full, "wb") as f:
             f.write(got)
-    return FileResponse(full, media_type="application/pdf", filename=name)
+    # Stamp every page with the buyer's email, so a shared copy shows whose it is.
+    email = ((s.get("customer_details") or {}).get("email") or "").strip()
+    try:
+        data = _ir_stamp_pdf(full, email, session_id[-8:])
+    except Exception as e:
+        logger.error("Integrity Records stamp failed: %s", e)
+        return FileResponse(full, media_type="application/pdf", filename=name)
+    from fastapi.responses import Response as _Resp
+    return _Resp(content=data, media_type="application/pdf",
+                 headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
+def _ir_stamp_pdf(path, email, order):
+    """Adds a small 'Licensed to <email>' line to the bottom of every page."""
+    import io
+    from pypdf import PdfReader, PdfWriter
+    from reportlab.pdfgen import canvas as _canvas
+    text = f"Licensed to {email or 'the buyer'}  \u00b7  Order {order}  \u00b7  Personal use only, please don't share"
+    reader = PdfReader(path)
+    writer = PdfWriter()
+    for page in reader.pages:
+        w = float(page.mediabox.width)
+        h = float(page.mediabox.height)
+        buf = io.BytesIO()
+        c = _canvas.Canvas(buf, pagesize=(w, h))
+        c.setFont("Helvetica", 7)
+        c.setFillColorRGB(0.45, 0.45, 0.5)
+        c.drawCentredString(w / 2, 16, text)
+        c.save()
+        buf.seek(0)
+        page.merge_page(PdfReader(buf).pages[0])
+        writer.add_page(page)
+    out = io.BytesIO()
+    writer.write(out)
+    return out.getvalue()
 
 
 @app.get("/api/verify-session")
