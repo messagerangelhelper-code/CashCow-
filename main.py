@@ -917,18 +917,30 @@ async def ir_download(session_id: str, item: str, request: Request):
         remote = os.environ.get("IR_CONTRACT_PDF_URL", "") if item == "ebook-contract" else ""
         if not remote:
             raise HTTPException(status_code=404, detail="This download is almost ready. Please check back soon.")
-        remote = remote.replace("dl=0", "dl=1")
-        try:
-            async with httpx.AsyncClient(follow_redirects=True, timeout=30) as client:
-                r = await client.get(remote)
-            if r.status_code != 200 or not r.content.startswith(b"%PDF"):
-                raise ValueError(f"status {r.status_code}")
-            os.makedirs(os.path.dirname(full), exist_ok=True)
-            with open(full, "wb") as f:
-                f.write(r.content)
-        except Exception as e:
-            logger.error("Integrity Records ebook fetch failed: %s", e)
+        base = remote.replace("&dl=0", "").replace("?dl=0", "?").replace("&dl=1", "")
+        tries = [
+            base + ("&" if "?" in base else "?") + "raw=1",
+            base + ("&" if "?" in base else "?") + "dl=1",
+            base.replace("www.dropbox.com", "dl.dropboxusercontent.com"),
+        ]
+        got = None
+        async with httpx.AsyncClient(follow_redirects=True, timeout=30,
+                                     headers={"User-Agent": "Mozilla/5.0 (CashCow server)"}) as client:
+            for url in tries:
+                try:
+                    r = await client.get(url)
+                    if r.status_code == 200 and r.content.lstrip()[:5] == b"%PDF-":
+                        got = r.content
+                        break
+                    logger.error("Integrity Records ebook fetch: %s gave %s %s %r", url.split("?")[0][-40:],
+                                 r.status_code, r.headers.get("content-type"), r.content[:40])
+                except Exception as e:
+                    logger.error("Integrity Records ebook fetch error: %s", e)
+        if not got:
             raise HTTPException(status_code=503, detail="This download is almost ready. Please check back soon.")
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "wb") as f:
+            f.write(got)
     return FileResponse(full, media_type="application/pdf", filename=name)
 
 
