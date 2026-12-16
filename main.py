@@ -409,14 +409,19 @@ async def submit_lead(payload: LeadRequest, request: Request):
     sales = source == "hire" or topic.lower().startswith("hire") or bool(screen)
     graded = grade_lead(name, email, message, phone, company, screen) if sales else None
 
+    lead_row = {"source": source, "name": name, "email": email, "phone": phone, "company": company,
+                "topic": topic, "message": message, "grade": (graded[0] if graded else None)}
     try:
         await asyncio.to_thread(send_lead_email, name, email, message, source=source, phone=phone, topic=topic,
                                 company=company, screen=screen, graded=graded)
+        asyncio.create_task(save_lead({**lead_row, "emailed": True}))
     except RuntimeError:
+        asyncio.create_task(save_lead(lead_row))
         logger.error("Lead email NOT sent: no Gmail app password and Amazon SES isn't ready.")
         return {"success": False, "error": "Lead email isn't configured yet."}
     except Exception as e:
         logger.error("Lead email NOT sent: %s: %s", type(e).__name__, e)
+        asyncio.create_task(save_lead(lead_row))
         short = {"hire": "Hire Me page", "chat": "website chat", "allaccess": "All Access sign-up"}.get(source, source)
         asyncio.create_task(lead_alert(name or "a website visitor", phone or email, message, short))
         return {"success": False, "error": "Could not send that right now — please try again."}
@@ -424,6 +429,20 @@ async def submit_lead(payload: LeadRequest, request: Request):
     short = {"hire": "Hire Me page", "chat": "website chat", "allaccess": "All Access sign-up"}.get(source, source)
     asyncio.create_task(lead_alert(name or "a website visitor", phone or email, message, short))
     return {"success": True}
+
+
+async def save_lead(row: dict):
+    """Keeps a permanent copy of every lead in Supabase (table cashcow_leads), even if the email is lost."""
+    if not (AUTH_SUPABASE_URL and AUTH_SUPABASE_SERVICE_KEY):
+        return
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            r = await client.post(f"{AUTH_SUPABASE_URL}/rest/v1/cashcow_leads",
+                                  headers={**_auth_headers(), "Prefer": "return=minimal"}, json=row)
+        if r.status_code >= 300:
+            logger.error("Lead not saved to Supabase: %s %s", r.status_code, r.text[:200])
+    except Exception as e:
+        logger.error("Lead not saved to Supabase: %s", e)
 
 
 # --- Stripe checkout ---
