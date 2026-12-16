@@ -78,8 +78,33 @@ MERGE_TAGS = {"first_name", "name", "email"}
 _ctx = {}  # filled by register(): account_user, auth_headers, supabase_url, check_rate_limit, logger, public_api
 
 
+GMAIL_ADDRESS = (os.environ.get("LEAD_GMAIL_ADDRESS") or "").strip()
+GMAIL_APP_PASSWORD = (os.environ.get("LEAD_GMAIL_APP_PASSWORD") or "").replace(" ", "").strip()
+
+
+def gmail_ready() -> bool:
+    return bool(GMAIL_ADDRESS and GMAIL_APP_PASSWORD)
+
+
 def ses_ready() -> bool:
-    return bool(SES_KEY_ID and SES_SECRET and MAIL_FROM)
+    """True when email can go out: through your Gmail (preferred when its app password is set) or Amazon SES."""
+    return gmail_ready() or bool(SES_KEY_ID and SES_SECRET and MAIL_FROM)
+
+
+def _gmail_send(raw: bytes, to_addr: str) -> str:
+    """Sends one finished email through your own Gmail (smtp.gmail.com, port 465, app password).
+    Gmail only sends from its own address, so From becomes "CashCow <your Gmail>"."""
+    import smtplib
+    msg = BytesParser(policy=policy.SMTP).parsebytes(raw)
+    shown = parseaddr(str(msg.get("From") or ""))[0] or "CashCow"
+    del msg["From"]
+    msg["From"] = formataddr((shown, GMAIL_ADDRESS))
+    if not msg.get("Reply-To") and MAIL_REPLY_TO:
+        msg["Reply-To"] = MAIL_REPLY_TO
+    with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=20) as server:
+        server.login(GMAIL_ADDRESS, GMAIL_APP_PASSWORD)
+        server.sendmail(GMAIL_ADDRESS, [to_addr], msg.as_bytes(policy=policy.SMTP))
+    return ""
 
 
 def _log():
@@ -124,7 +149,12 @@ class SESError(Exception):
 
 
 async def ses_send_raw(raw: bytes, to_addr: str) -> str:
-    """Sends one finished email through Amazon SES. Returns the SES message id."""
+    """Sends one finished email through Gmail when its app password is set, otherwise Amazon SES."""
+    if gmail_ready():
+        try:
+            return await asyncio.to_thread(_gmail_send, raw, to_addr)
+        except Exception as e:
+            raise SESError(f"Gmail couldn't send it ({type(e).__name__}: {str(e)[:150]}).", retry=True)
     if not ses_ready():
         raise SESError("Amazon SES isn't connected yet.")
     url = f"https://email.{SES_REGION}.amazonaws.com/v2/email/outbound-emails"
@@ -1006,6 +1036,7 @@ def register(app, *, account_user, auth_headers, supabase_url, check_rate_limit,
                 ses_ready(), bool(MAIL_POSTAL_ADDRESS), len(MAIL_ADMIN_EMAILS), len(MAIL_WEBHOOK_KEY) >= 16)
     # Shape check only (never the values): an AWS key ID is 20 characters starting AKIA,
     # a secret is 40 characters of letters, numbers, + and /.
+    logger.info("Sending through: %s", "Gmail" if gmail_ready() else "Amazon SES")
     logger.info("SES key shape: id length=%s starts AKIA=%s, secret length=%s secret chars ok=%s, same as id=%s",
                 len(SES_KEY_ID), SES_KEY_ID.startswith("AKIA"), len(SES_SECRET),
                 bool(re.fullmatch(r"[A-Za-z0-9+/]{40}", SES_SECRET)), SES_SECRET == SES_KEY_ID)
