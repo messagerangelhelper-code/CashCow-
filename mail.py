@@ -72,6 +72,8 @@ APP_TAGS = {
     "remedies": "My Home Kitchen Remedies", "letters": "My Letter Helper", "recall": "My Recall Check",
     "caregiver": "My Caregiver Circle", "fixit": "My Fix-It Helper", "shopping": "My Shopping Helper",
     "community": "CashCow Community", "allaccess": "All Access news",
+    "cashcow": "CashCow news", "facebook": "Facebook leads",
+    "leadreplyradar": "LeadReplyRadar", "platetrace": "PlateTrace",
 }
 MERGE_TAGS = {"first_name", "name", "email"}
 
