@@ -231,7 +231,7 @@ def render_body(body: str):
             if href:
                 html_parts.append(
                     f'<p style="margin:8px 0 20px"><a href="{html.escape(href)}" style="display:inline-block;'
-                    f'background:#3C3489;color:#ffffff;text-decoration:none;font-weight:bold;padding:12px 22px;'
+                    f'background:#D4A64A;color:#1c1c1c;text-decoration:none;font-weight:bold;padding:12px 22px;'
                     f'border-radius:10px">{label}</a></p>')
                 text_parts.append(f"{m.group(1)}: {href}")
             continue
@@ -283,7 +283,7 @@ def build_email(campaign: dict, sub: dict, test: bool = False) -> bytes:
 <body style="margin:0;padding:0;background:#f4f2ec">{pre}
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f4f2ec"><tr><td align="center" style="padding:20px 12px">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:600px;background:#ffffff;border-radius:14px;font-family:Arial,Helvetica,sans-serif;font-size:16px;color:#1b1b1b">
-<tr><td style="background:#3C3489;border-radius:14px 14px 0 0;padding:16px 24px;color:#ffffff;font-size:20px;font-weight:bold">Cash<span style="color:#D4A94D">Cow</span></td></tr>
+<tr><td style="background:#1c1c1c;border-radius:14px 14px 0 0;padding:14px 24px"><table role="presentation" cellpadding="0" cellspacing="0"><tr><td style="padding-right:12px"><img src="https://cashcowai.online/img/cashcow-email-icon.png" width="44" height="44" alt="CashCow" style="display:block;border-radius:50%"></td><td style="color:#ffffff;font-size:22px;font-weight:bold;font-family:Arial,Helvetica,sans-serif">Cash<span style="color:#D4A64A">Cow</span> <span style="font-size:14px;color:#D4A64A">AI</span></td></tr></table></td></tr>
 <tr><td style="padding:24px">{body_html}</td></tr>
 <tr><td style="padding:16px 24px 24px;border-top:1px solid #eeeae0;font-size:12px;line-height:1.6;color:#6b6b6b">
 You're getting this because you signed up for CashCow emails at cashcowai.online.<br>
