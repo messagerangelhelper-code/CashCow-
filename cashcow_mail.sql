@@ -538,3 +538,21 @@ begin
     execute format('grant execute on function %s to service_role', f);
   end loop;
 end $$;
+
+-- 2026-12-16: mail_confirm also returns name, token and "first" (first-ever confirmation),
+-- so the server can send the welcome email once. Re-subscribing records fresh consent.
+create or replace function public.mail_confirm(p_token text, p_ip text)
+returns json language plpgsql as $function$
+declare r public.mail_subscribers%rowtype; was_confirmed boolean;
+begin
+  select consent_at is not null into was_confirmed from public.mail_subscribers where token = p_token;
+  update public.mail_subscribers
+     set consent_at = case when status = 'subscribed' then coalesce(consent_at, now()) else now() end,
+         consent_ip = case when status = 'subscribed' and consent_ip is not null then consent_ip else left(p_ip, 60) end,
+         status = 'subscribed', updated_at = now()
+   where token = p_token and status in ('pending', 'subscribed', 'unsubscribed')
+   returning * into r;
+  if r.id is null then return json_build_object('ok', false); end if;
+  return json_build_object('ok', true, 'email', r.email, 'name', r.name, 'token', r.token,
+                           'first', not coalesce(was_confirmed, false));
+end $function$;

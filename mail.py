@@ -799,6 +799,68 @@ async def rpc(fn: str, args: dict):
         return None
 
 
+# ---------------------------------------------------------------- sign-ups and welcome
+
+WELCOME_EMAIL = {
+    "subject": "Welcome to CashCow, {{first_name}}",
+    "preheader": "Simple apps that take the stress out of daily life.",
+    "body": "\n".join([
+        "# Welcome to CashCow",
+        "",
+        "Hi {{first_name}},",
+        "",
+        "Thanks for confirming. CashCow builds simple apps that take the stress out of daily life. "
+        "Each one solves a real problem in a few taps.",
+        "",
+        "## What's on CashCow",
+        "",
+        "- **LeadReplyRadar:** never miss an email that needs a fast reply",
+        "- **PlateTrace:** clearer copies of blurry license plate footage",
+        "- **MyBillPilot:** keep every bill on track",
+        "- **Fit-Rend-Base:** your code, deploys and database in one place",
+        "",
+        "[[See the apps|https://cashcowai.online]]",
+        "",
+        "Questions? Just reply to this email. A real person reads every one.",
+    ]),
+}
+
+
+async def start_subscribe(email: str, name: str, tags: list, source: str, ip: str) -> None:
+    """Adds someone as 'pending' and emails them the confirm link (double opt-in).
+    Used by the sign-up form and by lead forms when the person ticks the news box."""
+    email = (email or "").strip().lower()[:254]
+    name = re.sub(r"[<>]", "", name or "").strip()[:80]
+    res = await rpc("mail_subscribe", {"p_email": email, "p_name": name, "p_tags": tags or [],
+                                       "p_source": source or "site", "p_ip": ip or ""})
+    if not (res and res.get("send_confirm")):
+        return
+    link = f"{_ctx['public_api']}/api/mail/confirm?t={res['token']}"
+    first = (" " + name.split()[0]) if name else ""
+    msg = EmailMessage()
+    msg["From"] = MAIL_FROM or "CashCow <news@cashcowai.online>"
+    msg["To"] = email
+    msg["Subject"] = "Please confirm your CashCow emails"
+    msg.set_content(f"Hi{first},\n\nTap this link to confirm you'd like CashCow tips and news by email:\n{link}\n\n"
+                    f"Didn't sign up? Just ignore this email and you won't hear from us.\n\n"
+                    f"CashCow\n{MAIL_POSTAL_ADDRESS}\n")
+    msg.add_alternative(
+        f'<p>Hi{html.escape(first)},</p><p>Tap the button to confirm you\'d like CashCow tips and news by email.</p>'
+        f'<p><a href="{html.escape(link)}" style="display:inline-block;background:#D4A64A;color:#1c1c1c;'
+        f'text-decoration:none;font-weight:bold;padding:12px 22px;border-radius:10px">Yes, sign me up</a></p>'
+        f'<p style="color:#666;font-size:13px">Didn\'t sign up? Just ignore this email and you won\'t hear from us.'
+        f'<br>CashCow, {html.escape(MAIL_POSTAL_ADDRESS)}</p>', subtype="html")
+    await ses_send_raw(msg.as_bytes(policy=policy.SMTP), email)
+
+
+async def send_welcome(sub: dict) -> None:
+    """Sends the welcome email the first time someone confirms."""
+    try:
+        await ses_send_raw(build_email(WELCOME_EMAIL, sub), sub["email"])
+    except Exception as e:
+        _log().error("Welcome email not sent: %s", type(e).__name__)
+
+
 # ---------------------------------------------------------------- the sender
 
 _running = set()
@@ -978,29 +1040,12 @@ def register(app, *, account_user, auth_headers, supabase_url, check_rate_limit,
             raise HTTPException(status_code=400, detail="Please enter a valid email address.")
         name = re.sub(r"[<>]", "", payload.name or "").strip()[:80]
         ip = request.client.host if request.client else ""
-        res = await rpc("mail_subscribe", {"p_email": email, "p_name": name, "p_tags": clean_tags(payload.tags),
-                                           "p_source": re.sub(r"[^a-z0-9-]", "", payload.source.lower())[:40] or "site",
-                                           "p_ip": ip})
-        if res and res.get("send_confirm"):
-            link = f"{_ctx['public_api']}/api/mail/confirm?t={res['token']}"
-            msg = EmailMessage()
-            msg["From"] = MAIL_FROM or "CashCow <news@cashcowai.online>"
-            msg["To"] = email
-            msg["Subject"] = "Please confirm your CashCow emails"
-            msg.set_content(f"Hi{(' ' + name.split()[0]) if name else ''},\n\nTap this link to confirm you'd like "
-                            f"CashCow tips and news by email:\n{link}\n\nDidn't sign up? Just ignore this email "
-                            f"and you won't hear from us.\n\nCashCow\n{MAIL_POSTAL_ADDRESS}\n")
-            msg.add_alternative(
-                f'<p>Hi{html.escape((" " + name.split()[0]) if name else "")},</p><p>Tap the button to confirm you\'d like '
-                f'CashCow tips and news by email.</p><p><a href="{html.escape(link)}" style="display:inline-block;'
-                f'background:#3C3489;color:#fff;text-decoration:none;font-weight:bold;padding:12px 22px;border-radius:10px">'
-                f'Yes, sign me up</a></p><p style="color:#666;font-size:13px">Didn\'t sign up? Just ignore this email and '
-                f'you won\'t hear from us.<br>CashCow, {html.escape(MAIL_POSTAL_ADDRESS)}</p>', subtype="html")
-            try:
-                await ses_send_raw(msg.as_bytes(policy=policy.SMTP), email)
-            except SESError as e:
-                logger.error("Confirmation email not sent: %s", e)
-                raise HTTPException(status_code=503, detail="Email sign-up isn't open yet. Please try again soon.")
+        try:
+            await start_subscribe(email, name, clean_tags(payload.tags),
+                                  re.sub(r"[^a-z0-9-]", "", payload.source.lower())[:40] or "site", ip)
+        except SESError as e:
+            logger.error("Confirmation email not sent: %s", e)
+            raise HTTPException(status_code=503, detail="Email sign-up isn't open yet. Please try again soon.")
         # Same answer whether or not they were already on the list, so nobody can check who is.
         return {"success": True, "message": "Almost done! Check your email and tap the link to confirm."}
 
@@ -1013,6 +1058,9 @@ def register(app, *, account_user, auth_headers, supabase_url, check_rate_limit,
         if not res or not res.get("ok"):
             return _page("Link not valid", "<h1>That link isn't valid anymore</h1>"
                          f'<p>Please sign up again on <a href="{SITE_URL}">cashcowai.online</a>.</p>', 400)
+        if res.get("first") and res.get("token"):
+            asyncio.create_task(send_welcome({"email": res["email"], "name": res.get("name") or "",
+                                              "token": res["token"]}))
         return _page("You're subscribed", "<h1>You're in! ✅</h1><p>Thanks for confirming. You'll get CashCow tips "
                      "and news by email. Every email has a one-tap unsubscribe link.</p>"
                      f'<p><a href="{SITE_URL}">Back to CashCow</a></p>')

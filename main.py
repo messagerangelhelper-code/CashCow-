@@ -138,6 +138,7 @@ class LeadRequest(BaseModel):
     screen: dict = {}    # screening answers from the chat (see LEAD_SCREEN)
     hp: str = ""         # hidden "honeypot" field: people never fill it in, spam bots do
     elapsed: int = 0     # milliseconds the form was open before sending
+    news: bool = False   # ticked "Send me CashCow news": gets the confirm email, then the welcome email
 
     @field_validator("name", "message", "phone", "source", "topic", "company")
     @classmethod
@@ -409,6 +410,9 @@ async def submit_lead(payload: LeadRequest, request: Request):
     sales = source == "hire" or topic.lower().startswith("hire") or bool(screen)
     graded = grade_lead(name, email, message, phone, company, screen) if sales else None
 
+    if payload.news:
+        asyncio.create_task(lead_to_mail_list(email, name, request.client.host if request.client else ""))
+
     lead_row = {"source": source, "name": name, "email": email, "phone": phone, "company": company,
                 "topic": topic, "message": message, "grade": (graded[0] if graded else None)}
     try:
@@ -429,6 +433,14 @@ async def submit_lead(payload: LeadRequest, request: Request):
     short = {"hire": "Hire Me page", "chat": "website chat", "allaccess": "All Access sign-up"}.get(source, source)
     asyncio.create_task(lead_alert(name or "a website visitor", phone or email, message, short))
     return {"success": True}
+
+
+async def lead_to_mail_list(email: str, name: str, ip: str):
+    """Lead ticked the news box: add them to CashCow Mail (tag "cashcow") and send the confirm email."""
+    try:
+        await cashcow_mail.start_subscribe(email, name, ["cashcow"], "lead", ip)
+    except Exception as e:
+        logger.error("Lead not added to CashCow Mail: %s", type(e).__name__)
 
 
 async def save_lead(row: dict):
