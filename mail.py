@@ -88,9 +88,35 @@ def gmail_ready() -> bool:
     return bool(GMAIL_ADDRESS and GMAIL_APP_PASSWORD)
 
 
+# Brevo SMTP relay: used first when its key is set. Login comes from Brevo > SMTP & API > SMTP.
+BREVO_SMTP_LOGIN = (os.environ.get("BREVO_SMTP_LOGIN") or "").strip()
+BREVO_SMTP_KEY = (os.environ.get("BREVO_SMTP_KEY") or "").strip()
+
+
+def brevo_ready() -> bool:
+    return bool(BREVO_SMTP_LOGIN and BREVO_SMTP_KEY and MAIL_FROM)
+
+
+def _brevo_send(raw: bytes, to_addr: str) -> str:
+    """Sends one finished email through Brevo's SMTP relay, from MAIL_FROM (a sender approved in Brevo)."""
+    import smtplib
+    msg = BytesParser(policy=policy.SMTP).parsebytes(raw)
+    if not msg.get("From"):
+        msg["From"] = MAIL_FROM
+    from_addr = parseaddr(str(msg.get("From")))[1] or parseaddr(MAIL_FROM)[1]
+    with smtplib.SMTP("smtp-relay.brevo.com", 587, timeout=30) as server:
+        server.ehlo(); server.starttls(); server.ehlo()
+        try:
+            server.login(BREVO_SMTP_LOGIN, BREVO_SMTP_KEY)
+        except smtplib.SMTPAuthenticationError:
+            raise RuntimeError("Brevo rejected the SMTP key. Check BREVO_SMTP_LOGIN and BREVO_SMTP_KEY on Render.")
+        server.sendmail(from_addr, [to_addr], msg.as_bytes(policy=policy.SMTP))
+    return ""
+
+
 def ses_ready() -> bool:
     """True when email can go out: through your Gmail (preferred when its app password is set) or Amazon SES."""
-    return gmail_ready() or bool(SES_KEY_ID and SES_SECRET and MAIL_FROM)
+    return brevo_ready() or gmail_ready() or bool(SES_KEY_ID and SES_SECRET and MAIL_FROM)
 
 
 def _gmail_send(raw: bytes, to_addr: str) -> str:
@@ -172,6 +198,11 @@ class SESError(Exception):
 
 async def ses_send_raw(raw: bytes, to_addr: str) -> str:
     """Sends one finished email through Gmail when its app password is set, otherwise Amazon SES."""
+    if brevo_ready():
+        try:
+            return await asyncio.to_thread(_brevo_send, raw, to_addr)
+        except Exception as e:
+            raise SESError(f"Brevo couldn't send it ({type(e).__name__}: {str(e)[:150]}).", retry=True)
     if gmail_ready():
         try:
             return await asyncio.to_thread(_gmail_send, raw, to_addr)
@@ -1058,7 +1089,7 @@ def register(app, *, account_user, auth_headers, supabase_url, check_rate_limit,
                 ses_ready(), bool(MAIL_POSTAL_ADDRESS), len(MAIL_ADMIN_EMAILS), len(MAIL_WEBHOOK_KEY) >= 16)
     # Shape check only (never the values): an AWS key ID is 20 characters starting AKIA,
     # a secret is 40 characters of letters, numbers, + and /.
-    logger.info("Sending through: %s", "Gmail" if gmail_ready() else "Amazon SES")
+    logger.info("Sending through: %s", "Brevo" if brevo_ready() else "Gmail" if gmail_ready() else "Amazon SES")
     logger.info("SES key shape: id length=%s starts AKIA=%s, secret length=%s secret chars ok=%s, same as id=%s",
                 len(SES_KEY_ID), SES_KEY_ID.startswith("AKIA"), len(SES_SECRET),
                 bool(re.fullmatch(r"[A-Za-z0-9+/]{40}", SES_SECRET)), SES_SECRET == SES_KEY_ID)
