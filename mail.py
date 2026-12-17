@@ -1089,6 +1089,9 @@ def register(app, *, account_user, auth_headers, supabase_url, check_rate_limit,
                 ses_ready(), bool(MAIL_POSTAL_ADDRESS), len(MAIL_ADMIN_EMAILS), len(MAIL_WEBHOOK_KEY) >= 16)
     # Shape check only (never the values): an AWS key ID is 20 characters starting AKIA,
     # a secret is 40 characters of letters, numbers, + and /.
+    logger.info("Brevo key shape: login ends @smtp-brevo.com=%s, key starts xsmtpsib-=%s, key starts xkeysib-=%s, key length=%s",
+                BREVO_SMTP_LOGIN.endswith("@smtp-brevo.com"), BREVO_SMTP_KEY.startswith("xsmtpsib-"),
+                BREVO_SMTP_KEY.startswith("xkeysib-"), len(BREVO_SMTP_KEY))
     logger.info("Sending through: %s", "Brevo" if brevo_ready() else "Gmail" if gmail_ready() else "Amazon SES")
     logger.info("SES key shape: id length=%s starts AKIA=%s, secret length=%s secret chars ok=%s, same as id=%s",
                 len(SES_KEY_ID), SES_KEY_ID.startswith("AKIA"), len(SES_SECRET),
