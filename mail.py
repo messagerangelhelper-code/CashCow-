@@ -103,9 +103,29 @@ def _gmail_send(raw: bytes, to_addr: str) -> str:
     msg["From"] = formataddr((shown, GMAIL_ADDRESS))
     if not msg.get("Reply-To") and MAIL_REPLY_TO:
         msg["Reply-To"] = MAIL_REPLY_TO
-    with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=20) as server:
-        server.login(GMAIL_ADDRESS, GMAIL_APP_PASSWORD)
-        server.sendmail(GMAIL_ADDRESS, [to_addr], msg.as_bytes(policy=policy.SMTP))
+    data = msg.as_bytes(policy=policy.SMTP)
+    last = None
+    # Port 465 first; if Gmail drops the connection, try once more on port 587 (STARTTLS).
+    for port in (465, 587):
+        stage = "connect"
+        try:
+            if port == 465:
+                server = smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30)
+            else:
+                server = smtplib.SMTP("smtp.gmail.com", 587, timeout=30)
+                server.ehlo(); server.starttls(); server.ehlo()
+            with server:
+                stage = "sign-in"
+                server.login(GMAIL_ADDRESS, GMAIL_APP_PASSWORD)
+                stage = "send"
+                server.sendmail(GMAIL_ADDRESS, [to_addr], data)
+            return ""
+        except smtplib.SMTPAuthenticationError:
+            raise RuntimeError("Gmail rejected the app password. Make a new one and update LEAD_GMAIL_APP_PASSWORD on Render.")
+        except (smtplib.SMTPServerDisconnected, ConnectionError, OSError) as e:
+            last = f"{type(e).__name__} at {stage} (port {port}): {e}"
+            continue
+    raise RuntimeError(last or "Gmail connection failed")
     return ""
 
 
