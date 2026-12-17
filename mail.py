@@ -108,8 +108,9 @@ def _brevo_send(raw: bytes, to_addr: str) -> str:
         server.ehlo(); server.starttls(); server.ehlo()
         try:
             server.login(BREVO_SMTP_LOGIN, BREVO_SMTP_KEY)
-        except smtplib.SMTPAuthenticationError:
-            raise RuntimeError("Brevo rejected the SMTP key. Check BREVO_SMTP_LOGIN and BREVO_SMTP_KEY on Render.")
+        except smtplib.SMTPAuthenticationError as e:
+            detail = (e.smtp_error or b"").decode("utf-8", "replace")[:160]
+            raise RuntimeError(f"Brevo rejected the sign-in ({e.smtp_code}: {detail})")
         server.sendmail(from_addr, [to_addr], msg.as_bytes(policy=policy.SMTP))
     return ""
 
