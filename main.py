@@ -705,6 +705,15 @@ PLANS = {
         "interval": "year",
         "app": "scamshield",
     },
+    # --- Face clock full version: one-time, unlocks on the buyer's own devices ---
+    "faceclock": {
+        "label": "One time",
+        "name": "Face clock — full version",
+        "amount": 499,       # $4.99, one time
+        "mode": "payment",
+        "interval": None,
+        "app": "faceclock",
+    },
 }
 
 # What each purchase includes, shown under the plan name on Stripe's checkout page.
@@ -721,6 +730,8 @@ PLAN_INCLUDES = {
     "fixit": "My Home: saved projects, a repair log with costs, and home maintenance reminders.",
     "shopping": "More lists, price notes with the best price you found, and restock reminders.",
     "scamshield": "Unlimited scam checks in every ScamShield tool, plus Email Guard automatic email protection.",
+    "faceclock": "Your own photos with the cartoon look, the Christmas pack (Santa, Mrs. Claus, an elf, a reindeer and a snow frame) "
+                 "and every holiday pack added later. Works on up to 3 of your devices.",
 }
 
 
@@ -754,6 +765,7 @@ APP_URLS = {
     "fixit": FIXIT_URL,
     "shopping": SHOPPING_URL,
     "scamshield": GUARD_URL,
+    "faceclock": f"{SITE_URL}/faceclock",
 }
 
 # Other places a checkout can start from, so people land back where they began.
@@ -1051,6 +1063,157 @@ async def verify_session(session_id: str, request: Request, app: str = "mybillpi
         await save_entitlement(metadata["user_id"], bought, metadata.get("plan", ""), session)
 
     return {"premium": bool(paid and active), "plan": metadata.get("plan"), "via": bought}
+
+
+# ---------------------------------------------------------------------------
+# Face clock (cashcowai.online/faceclock): the page itself only has the free
+# part. The paid part (own photos, cartoon look, holiday packs, frames) lives
+# in faceclock_pro.js and is handed out here only after Stripe confirms the
+# purchase. Each purchase works on up to FACECLOCK_MAX_DEVICES devices; the
+# device list is kept on the Stripe payment itself, so no database is needed.
+# A refunded or disputed payment stops working the next time the page opens.
+# ---------------------------------------------------------------------------
+import base64 as _fc_b64
+import hashlib as _fc_hashlib
+import hmac as _fc_hmac
+import json as _fc_json
+
+FACECLOCK_MAX_DEVICES = int(os.environ.get("FACECLOCK_MAX_DEVICES", "3"))
+FACECLOCK_TOKEN_DAYS = 30
+FACECLOCK_ORIGINS = {"https://cashcowai.online", "https://www.cashcowai.online"}
+_FC_SECRET = (os.environ.get("FACECLOCK_SECRET")
+              or _fc_hashlib.sha256(("faceclock-token|" + STRIPE_SECRET_KEY).encode()).hexdigest()).encode()
+_FC_SESSION_RE = re.compile(r"cs_(test|live)_[A-Za-z0-9]{10,200}")
+_FC_DEVICE_RE = re.compile(r"[a-f0-9]{32}")
+_fc_hits: dict[str, list[float]] = {}
+_FC_CODE = None
+
+
+def _fc_rate(request: Request, limit: int = 20, window: int = 60):
+    ip = request.client.host if request.client else "unknown"
+    now = time.time()
+    hits = [t for t in _fc_hits.get(ip, []) if now - t < window]
+    if len(hits) >= limit:
+        raise HTTPException(status_code=429, detail="Too many tries. Please wait a minute and try again.")
+    hits.append(now)
+    _fc_hits[ip] = hits
+
+
+def _fc_origin(request: Request):
+    # Only the real Face clock page may ask; copies on other sites are turned away.
+    if request.headers.get("origin", "") not in FACECLOCK_ORIGINS:
+        raise HTTPException(status_code=403, detail="Open the Face clock at cashcowai.online/faceclock.")
+
+
+def _fc_sign(session_id: str, device: str) -> str:
+    body = _fc_b64.urlsafe_b64encode(_fc_json.dumps(
+        {"s": session_id, "d": device, "e": int(time.time()) + FACECLOCK_TOKEN_DAYS * 86400},
+        separators=(",", ":")).encode()).decode().rstrip("=")
+    sig = _fc_hmac.new(_FC_SECRET, body.encode(), _fc_hashlib.sha256).hexdigest()
+    return f"{body}.{sig}"
+
+
+def _fc_read(token: str):
+    try:
+        body, sig = (token or "").split(".", 1)
+        good = _fc_hmac.new(_FC_SECRET, body.encode(), _fc_hashlib.sha256).hexdigest()
+        if not _fc_hmac.compare_digest(sig, good):
+            return None
+        data = _fc_json.loads(_fc_b64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
+        if int(data.get("e", 0)) < time.time():
+            return None
+        return data
+    except Exception:
+        return None
+
+
+def _fc_module(order: str) -> str:
+    global _FC_CODE
+    if _FC_CODE is None:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "faceclock_pro.js")
+        with open(path, encoding="utf-8") as f:
+            _FC_CODE = f.read()
+    # Every copy says whose it is, and refuses to run anywhere but cashcowai.online.
+    return (f"/* Face clock full version. Licensed to order {order}. Personal use only, please don't share. */\n"
+            "if(!/(^|\\.)cashcowai\\.online$/i.test(location.hostname))throw new Error('Face clock: this copy only works at cashcowai.online');\n"
+            + _FC_CODE)
+
+
+def _fc_check(session_id: str, device: str, add: bool) -> str:
+    """Confirms with Stripe that this purchase is paid for, not refunded or
+    disputed, and that this device is one of its allowed devices. Returns a
+    short order number for the page."""
+    try:
+        session = stripe.checkout.Session.retrieve(session_id, expand=["payment_intent.latest_charge"])
+    except stripe.error.InvalidRequestError:
+        raise HTTPException(status_code=403, detail="We couldn't find that purchase. Check your unlock code.")
+    except stripe.error.StripeError:
+        raise HTTPException(status_code=502, detail="Couldn't reach the payment service. Try again shortly.")
+    md = session.get("metadata") or {}
+    paid = session.get("status") == "complete" and session.get("payment_status") in ("paid", "no_payment_required")
+    if md.get("app") not in ("faceclock", "allaccess") or not paid:
+        raise HTTPException(status_code=403, detail="That code isn't a paid Face clock purchase.")
+    order = session_id[-8:].upper()
+    pi = session.get("payment_intent")
+    if not pi or isinstance(pi, str):
+        return order  # $0 promo checkouts and All Access have no payment to attach devices to
+    charge = pi.get("latest_charge")
+    if charge and not isinstance(charge, str) and (charge.get("refunded") or charge.get("disputed")):
+        raise HTTPException(status_code=403, detail="This purchase was refunded, so the full version is off.")
+    pmd = pi.get("metadata") or {}
+    devices = [d for d in (pmd.get("faceclock_devices") or "").split(",") if d]
+    if device in devices:
+        return order
+    if not add:
+        raise HTTPException(status_code=403, detail="This device isn't unlocked yet. Paste your unlock code.")
+    if len(devices) >= FACECLOCK_MAX_DEVICES:
+        raise HTTPException(status_code=403, detail=f"This unlock code is already used on {FACECLOCK_MAX_DEVICES} devices. "
+                                                    "Email hello@cashcowai.online and we'll help.")
+    try:
+        stripe.PaymentIntent.modify(pi["id"], metadata={"faceclock_devices": ",".join(devices + [device])})
+    except stripe.error.StripeError as e:
+        logger.error("Face clock: couldn't save device on payment %s: %s", pi.get("id"), e)
+        raise HTTPException(status_code=502, detail="Couldn't finish unlocking. Try again shortly.")
+    return order
+
+
+class FaceclockActivate(BaseModel):
+    session_id: str
+    device: str
+
+
+class FaceclockLoad(BaseModel):
+    token: str
+    device: str
+
+
+@app.post("/api/faceclock/activate")
+def faceclock_activate(payload: FaceclockActivate, request: Request):
+    """After checkout, or with the unlock code on another device: checks the
+    purchase with Stripe, adds this device, and hands out the paid part."""
+    _fc_origin(request)
+    _fc_rate(request, limit=8)
+    if not STRIPE_SECRET_KEY:
+        raise HTTPException(status_code=500, detail="Payments aren't configured yet.")
+    if not _FC_SESSION_RE.fullmatch(payload.session_id or "") or not _FC_DEVICE_RE.fullmatch(payload.device or ""):
+        raise HTTPException(status_code=400, detail="That unlock code doesn't look right.")
+    order = _fc_check(payload.session_id, payload.device, add=True)
+    return {"token": _fc_sign(payload.session_id, payload.device), "code": _fc_module(order), "order": order}
+
+
+@app.post("/api/faceclock/pro")
+def faceclock_pro(payload: FaceclockLoad, request: Request):
+    """Each time the page opens on an unlocked device: re-checks the purchase
+    (so refunds switch it off) and sends the paid part with a fresh token."""
+    _fc_origin(request)
+    _fc_rate(request)
+    if not STRIPE_SECRET_KEY:
+        raise HTTPException(status_code=500, detail="Payments aren't configured yet.")
+    data = _fc_read(payload.token)
+    if not data or data.get("d") != payload.device:
+        raise HTTPException(status_code=401, detail="Please unlock this device again.")
+    order = _fc_check(data["s"], payload.device, add=False)
+    return {"token": _fc_sign(data["s"], payload.device), "code": _fc_module(order), "order": order}
 
 
 @app.post("/api/reviews")
