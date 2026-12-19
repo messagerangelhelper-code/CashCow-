@@ -1210,6 +1210,22 @@ def faceclock_activate(payload: FaceclockActivate, request: Request):
     return {"token": _fc_sign(payload.session_id, payload.device), "code": _fc_module(order), "order": order}
 
 
+@app.get("/api/faceclock/zip")
+def faceclock_zip(zip: str, request: Request):
+    """Turns a US ZIP code into a rough spot for the clock's weather, from the
+    ZIP list already on this server, so no outside map service is used."""
+    _fc_origin(request)
+    _fc_rate(request)
+    z = re.sub(r"\D", "", zip or "")[:5]
+    if len(z) != 5:
+        raise HTTPException(status_code=400, detail="Enter a 5-digit US ZIP code.")
+    import ecom
+    v = ecom.zips().get(z)
+    if not v:
+        raise HTTPException(status_code=404, detail="We couldn't find that ZIP code.")
+    return {"lat": round(float(v[0]), 2), "lon": round(float(v[1]), 2), "city": v[2], "state": v[3]}
+
+
 @app.post("/api/faceclock/pro")
 def faceclock_pro(payload: FaceclockLoad, request: Request):
     """Each time the page opens on an unlocked device: re-checks the purchase
