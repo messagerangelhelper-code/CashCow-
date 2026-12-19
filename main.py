@@ -778,6 +778,14 @@ RETURN_URLS = {
 # Premium that apps can ask about: each app's own, plus All Access.
 PREMIUM_KEYS = set(APP_URLS) | {"allaccess"}
 
+# Sold separately: All Access never unlocks these.
+ALLACCESS_EXCLUDED = {"faceclock", "encompass", "integrityrecords", "fitrendbase", "leadreplyradar_realtor"}
+
+
+def unlocks_for(app: str) -> tuple:
+    """Purchases that unlock this app: its own, plus All Access unless the app is sold separately."""
+    return (app,) if app in ALLACCESS_EXCLUDED else (app, "allaccess")
+
 
 class CheckoutRequest(BaseModel):
     plan: str
@@ -1050,7 +1058,7 @@ async def verify_session(session_id: str, request: Request, app: str = "mybillpi
         raise HTTPException(status_code=400, detail="Unknown app.")
     metadata = session.get("metadata") or {}
     bought = metadata.get("app")
-    if bought != app and bought != "allaccess":
+    if bought not in unlocks_for(app):
         return {"premium": False, "reason": f"not_{app}"}
 
     paid = session.get("status") == "complete" and session.get("payment_status") in ("paid", "no_payment_required")
@@ -1152,7 +1160,7 @@ def _fc_check(session_id: str, device: str, add: bool) -> str:
         raise HTTPException(status_code=502, detail="Couldn't reach the payment service. Try again shortly.")
     md = session.get("metadata") or {}
     paid = session.get("status") == "complete" and session.get("payment_status") in ("paid", "no_payment_required")
-    if md.get("app") not in ("faceclock", "allaccess") or not paid:
+    if md.get("app") not in unlocks_for("faceclock") or not paid:
         raise HTTPException(status_code=403, detail="That code isn't a paid Face clock purchase.")
     order = session_id[-8:].upper()
     pi = session.get("payment_intent")
@@ -1358,7 +1366,7 @@ async def get_entitlements(request: Request, app: str = "healthscan"):
             resp = await client.get(
                 f"{AUTH_SUPABASE_URL}/rest/v1/cashcow_entitlements",
                 headers=_auth_headers(),
-                params={"user_id": f"eq.{user['id']}", "app": f"in.({app},allaccess)", "select": "*", "order": "updated_at.desc"},
+                params={"user_id": f"eq.{user['id']}", "app": "in.(" + ",".join(unlocks_for(app)) + ")", "select": "*", "order": "updated_at.desc"},
             )
         rows = resp.json() if resp.status_code == 200 else []
     except (httpx.HTTPError, ValueError):
@@ -1391,7 +1399,7 @@ async def claim_purchase(payload: ClaimRequest, request: Request, app: str = "he
         raise HTTPException(status_code=404, detail="Purchase not found.")
     metadata = session.get("metadata") or {}
     paid = session.get("status") == "complete" and session.get("payment_status") in ("paid", "no_payment_required")
-    if metadata.get("app") not in (app, "allaccess") or not paid:
+    if metadata.get("app") not in unlocks_for(app) or not paid:
         raise HTTPException(status_code=400, detail="That purchase isn't for this app.")
     owner = metadata.get("user_id")
     if owner and owner != user["id"]:
@@ -2078,7 +2086,7 @@ async def _user_premium(user_id: str, app_name: str) -> bool:
             resp = await client.get(
                 f"{AUTH_SUPABASE_URL}/rest/v1/cashcow_entitlements",
                 headers=_auth_headers(),
-                params={"user_id": f"eq.{user_id}", "app": f"in.({app_name},allaccess)", "select": "*", "order": "updated_at.desc"},
+                params={"user_id": f"eq.{user_id}", "app": "in.(" + ",".join(unlocks_for(app_name)) + ")", "select": "*", "order": "updated_at.desc"},
             )
         rows = resp.json() if resp.status_code == 200 else []
     except (httpx.HTTPError, ValueError):
@@ -2425,7 +2433,7 @@ async def _session_premium(session_id: str, app_name: str) -> bool:
     except stripe.error.StripeError:
         return False
     bought = (session.get("metadata") or {}).get("app")
-    if bought not in (app_name, "allaccess"):
+    if bought not in unlocks_for(app_name):
         return False
     paid = session.get("status") == "complete" and session.get("payment_status") in ("paid", "no_payment_required")
     sub = session.get("subscription")
