@@ -720,7 +720,8 @@ PLANS = {
 PLAN_INCLUDES = {
     "allaccess": "Premium in every CashCow app with a CashCow sign-in: ScamShield Premium (unlimited checks and Email Guard), "
                  "My Health Check Scan, My Home Kitchen Remedies, My Letter Helper, My Recall Check, My Caregiver Circle, "
-                 "My Fix-It Helper, My Shopping Helper, and every new CashCow app. Sign in with the same CashCow account in any app.",
+                 "My Fix-It Helper, My Shopping Helper, and every new CashCow app. Sign in with the same CashCow account in any app. "
+                 "Not included: Encompass, Integrity Records, Fit-Rend-Base, LeadReplyRadar for Realtors and Face clock (each sold separately).",
     "mybillpilot": "Unlimited bills and kids, plus every MyBillPilot Premium feature.",
     "healthscan": "Healthier swaps with side-by-side comparisons, your avoid list, and your full scan history.",
     "homeremedy": "My Remedies (save favorites), My Kitchen (see what you can make now), and a shopping list.",
