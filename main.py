@@ -1226,6 +1226,51 @@ def faceclock_zip(zip: str, request: Request):
     return {"lat": round(float(v[0]), 2), "lon": round(float(v[1]), 2), "city": v[2], "state": v[3]}
 
 
+_fc_wx_cache: dict[str, tuple[float, dict]] = {}
+
+
+@app.get("/api/faceclock/weather")
+async def faceclock_weather(lat: float, lon: float, request: Request):
+    """Backup for the clock's weather when a phone can't reach the National
+    Weather Service itself. Rounds the spot to about a kilometer, keeps
+    nothing but a 30-minute cache, and returns only the forecast."""
+    _fc_origin(request)
+    _fc_rate(request)
+    if not (18 <= lat <= 72 and -180 <= lon <= -60):
+        raise HTTPException(status_code=404, detail="Weather works for US places only.")
+    key = f"{lat:.2f},{lon:.2f}"
+    hit = _fc_wx_cache.get(key)
+    if hit and time.time() - hit[0] < 1800:
+        return hit[1]
+    headers = {"User-Agent": "CashCow Face clock (hello@cashcowai.online)", "Accept": "application/geo+json"}
+    try:
+        async with httpx.AsyncClient(timeout=10, headers=headers) as client:
+            pr = await client.get(f"https://api.weather.gov/points/{key}")
+            if pr.status_code == 404:
+                raise HTTPException(status_code=404, detail="Weather works for US places only.")
+            pr.raise_for_status()
+            props = pr.json().get("properties") or {}
+            fu = props.get("forecast") or ""
+            if not fu.startswith("https://api.weather.gov/"):
+                raise HTTPException(status_code=502, detail="The weather service didn't answer. It will try again soon.")
+            fr = await client.get(fu)
+            fr.raise_for_status()
+            periods = (fr.json().get("properties") or {}).get("periods") or []
+    except HTTPException:
+        raise
+    except (httpx.HTTPError, ValueError) as e:
+        logger.error("Face clock weather: %s", e)
+        raise HTTPException(status_code=502, detail="The weather service didn't answer. It will try again soon.")
+    rl = ((props.get("relativeLocation") or {}).get("properties") or {})
+    keep = ("name", "startTime", "isDaytime", "temperature", "shortForecast", "probabilityOfPrecipitation")
+    out = {"place": f"{rl.get('city', '')}, {rl.get('state', '')}".strip(", "),
+           "periods": [{k: p.get(k) for k in keep} for p in periods[:8]]}
+    if len(_fc_wx_cache) > 2000:
+        _fc_wx_cache.clear()
+    _fc_wx_cache[key] = (time.time(), out)
+    return out
+
+
 @app.post("/api/faceclock/pro")
 def faceclock_pro(payload: FaceclockLoad, request: Request):
     """Each time the page opens on an unlocked device: re-checks the purchase
