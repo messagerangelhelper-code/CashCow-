@@ -475,7 +475,7 @@ PLANS = {
     "rent": {
         "label": "Monthly",
         "name": "CashCow All Access — Monthly",
-        "amount": 2900,      # $29.00, in cents
+        "amount": 3499,      # $34.99, in cents
         "mode": "subscription",
         "interval": "month",
         "grants": "allaccess",
@@ -483,7 +483,7 @@ PLANS = {
     "lease": {
         "label": "Yearly",
         "name": "CashCow All Access — Yearly",
-        "amount": 24900,     # $249.00
+        "amount": 29900,     # $299.00
         "mode": "subscription",
         "interval": "year",
         "grants": "allaccess",
