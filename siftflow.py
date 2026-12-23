@@ -160,7 +160,11 @@ async def ask_image(prompt: str, user_id: str = "", job_id: str = "") -> tuple[s
             if r.status_code == 400 and "safety" in r.text.lower():
                 raise AIError("That image request was blocked by the safety rules. Try different wording.")
             raise AIError("ChatGPT couldn't make this image.")
-        png = base64.b64decode(r.json()["data"][0]["b64_json"])
+        item = r.json()["data"][0]
+        if item.get("b64_json"):
+            png = base64.b64decode(item["b64_json"])
+        else:
+            png = (await client.get(item["url"])).content
         path = f"{user_id}/{job_id}.png"
         headers = {k: v for k, v in _ctx["headers"]().items() if k.lower() != "content-type"}
         up = await client.post(f"{_ctx['url']}/storage/v1/object/siftflow/{path}", content=png,
