@@ -468,7 +468,9 @@ def register(app, *, account_user, auth_headers, supabase_url, logger):
             if ELEVENLABS_API_KEY:
                 try:
                     r = await client.get("https://api.elevenlabs.io/v1/voices", headers={"xi-api-key": ELEVENLABS_API_KEY})
-                    for v in (r.json().get("voices") or [])[:60]:
+                    if r.status_code != 200:
+                        logger.error("SiftFlow ElevenLabs voices %s: %s", r.status_code, r.text[:200])
+                    for v in ((r.json().get("voices") if r.status_code == 200 else None) or [])[:60]:
                         labels = v.get("labels") or {}
                         out["voices"].append({"id": v.get("voice_id"), "name": v.get("name"),
                                               "info": " · ".join(x for x in [labels.get("gender"), labels.get("accent")] if x)})
@@ -503,7 +505,15 @@ def register(app, *, account_user, auth_headers, supabase_url, logger):
                                                          "info": v.get("gender") or ""})
                 except (httpx.HTTPError, ValueError):
                     logger.error("SiftFlow couldn't list HeyGen avatars/voices")
-        if out["voices"] or out["avatars"]:
+        if ELEVENLABS_API_KEY and not out["voices"]:
+            # The key can't list voices (no "Voices: Read" permission): offer ElevenLabs' standard voices.
+            out["voices"] = [{"id": i, "name": n, "info": g} for i, n, g in (
+                ("21m00Tcm4TlvDq8ikWAM", "Rachel", "female · calm"), ("EXAVITQu4vr4xnSDxMaL", "Bella", "female · soft"),
+                ("pNInz6obpgDQGcFmaJgB", "Adam", "male · deep"), ("ErXwobaYiN019PkySvjV", "Antoni", "male · warm"),
+                ("TxGEqnHWrfWFTfGW9XjX", "Josh", "male · young"))]
+        logger.info("SiftFlow options: %s voices, %s avatars, %s HeyGen voices",
+                    len(out["voices"]), len(out["avatars"]), len(out["heygen_voices"]))
+        if out["voices"] and out["avatars"]:
             _OPTIONS_CACHE.update(at=time.time(), data=out)
         return out
 
