@@ -38,6 +38,7 @@ ALLOWED_ORIGINS = [
     "https://scamshield-email-guard.onrender.com",      # ScamShield Email Guard (part of ScamShield Premium)
     "https://cashcow-ecommerce.onrender.com",           # CashCow eCommerce control dashboard (admins only)
     "https://integrity-records-app.onrender.com",       # Integrity Records app (ringtone checkout)
+    "https://siftflow-e7oj.onrender.com",               # SiftFlow app (siftflow.py)
 ]
 
 app.add_middleware(
@@ -2460,6 +2461,13 @@ import ecom as cashcow_ecom
 
 cashcow_ecom.register(app, account_user=lambda auth: account_user(auth), auth_headers=_auth_headers,
                       supabase_url=AUTH_SUPABASE_URL, logger=logger)
+
+
+# --- SiftFlow: one app, the best AI for each job (siftflow.py; app in the Siftflow repo) ---
+import siftflow
+
+siftflow.register(app, account_user=lambda auth: account_user(auth), auth_headers=_auth_headers,
+                  supabase_url=AUTH_SUPABASE_URL, logger=logger)
 
 
 # --- ScamShield "My Data Exposure": has this email shown up in a data breach? ---
