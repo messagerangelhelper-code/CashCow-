@@ -26,7 +26,7 @@ from pydantic import BaseModel, Field
 ANTHROPIC_API_KEY = (os.environ.get("SIFTFLOW_ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_API_KEY") or "").strip()
 DEEPSEEK_API_KEY = (os.environ.get("DEEPSEEK_API_KEY") or "").strip()
 OPENAI_API_KEY = (os.environ.get("SIFTFLOW_OPENAI_API_KEY") or os.environ.get("OPENAI_API_KEY") or "").strip()
-IMAGE_MODEL = (os.environ.get("SIFTFLOW_IMAGE_MODEL") or "gpt-image-1").strip()
+IMAGE_MODEL = (os.environ.get("SIFTFLOW_IMAGE_MODEL") or "gpt-image-2.5-flare").strip()
 APP_URL = (os.environ.get("SIFTFLOW_APP_URL") or "https://siftflow-e7oj.onrender.com").strip().rstrip("/")
 CLAUDE_MODEL = (os.environ.get("SIFTFLOW_CLAUDE_MODEL") or "claude-sonnet-5-5").strip()
 DEEPSEEK_MODEL = (os.environ.get("SIFTFLOW_DEEPSEEK_MODEL") or "deepseek-chat").strip()
@@ -153,7 +153,7 @@ async def ask_image(prompt: str, user_id: str = "", job_id: str = "") -> tuple[s
         raise AIError("Images aren't set up yet.")
     async with httpx.AsyncClient(timeout=180) as client:
         r = await client.post("https://api.openai.com/v1/images/generations", json={
-            "model": IMAGE_MODEL, "prompt": prompt, "size": "1024x1024", "quality": "medium", "n": 1,
+            "model": IMAGE_MODEL, "prompt": prompt, "size": "1024x1024", "n": 1,
         }, headers={"Authorization": f"Bearer {OPENAI_API_KEY}", "Content-Type": "application/json"})
         if r.status_code != 200:
             _log().error("OpenAI image refused (%s): %s", r.status_code, r.text[:300])
