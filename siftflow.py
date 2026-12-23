@@ -6,7 +6,7 @@ Database: sf_accounts, sf_jobs, sf_ledger + sf_ensure_account / sf_charge / sf_c
 (migration in the Siftflow repo, supabase/migrations/).
 
 Render settings (cashcow-reviews-api > Environment):
-  ANTHROPIC_API_KEY   Claude (already set for CashCow)
+  SIFTFLOW_ANTHROPIC_API_KEY   Claude, SiftFlow's own key (falls back to ANTHROPIC_API_KEY)
   DEEPSEEK_API_KEY    DeepSeek research
 Optional: SIFTFLOW_CLAUDE_MODEL, SIFTFLOW_DEEPSEEK_MODEL, SIFTFLOW_FREE_CREDITS
 """
@@ -20,7 +20,8 @@ import httpx
 from fastapi import Header, HTTPException
 from pydantic import BaseModel, Field
 
-ANTHROPIC_API_KEY = (os.environ.get("ANTHROPIC_API_KEY") or "").strip()
+# SiftFlow's own Claude key when set (so its spending shows separately), else the shared CashCow key.
+ANTHROPIC_API_KEY = (os.environ.get("SIFTFLOW_ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_API_KEY") or "").strip()
 DEEPSEEK_API_KEY = (os.environ.get("DEEPSEEK_API_KEY") or "").strip()
 CLAUDE_MODEL = (os.environ.get("SIFTFLOW_CLAUDE_MODEL") or "claude-sonnet-5-5").strip()
 DEEPSEEK_MODEL = (os.environ.get("SIFTFLOW_DEEPSEEK_MODEL") or "deepseek-chat").strip()
