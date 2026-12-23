@@ -9,6 +9,8 @@ Render settings (cashcow-reviews-api > Environment):
   SIFTFLOW_ANTHROPIC_API_KEY   Claude, SiftFlow's own key (falls back to ANTHROPIC_API_KEY)
   DEEPSEEK_API_KEY    DeepSeek research
   SIFTFLOW_OPENAI_API_KEY   ChatGPT images (falls back to OPENAI_API_KEY)
+  SIFTFLOW_ELEVENLABS_API_KEY   ElevenLabs voiceovers
+  SIFTFLOW_HEYGEN_API_KEY   HeyGen avatar videos
   STRIPE_SECRET_KEY   credit packs (shared with CashCow)
 Optional: SIFTFLOW_CLAUDE_MODEL, SIFTFLOW_DEEPSEEK_MODEL, SIFTFLOW_FREE_CREDITS
 """
@@ -27,13 +29,27 @@ ANTHROPIC_API_KEY = (os.environ.get("SIFTFLOW_ANTHROPIC_API_KEY") or os.environ.
 DEEPSEEK_API_KEY = (os.environ.get("DEEPSEEK_API_KEY") or "").strip()
 OPENAI_API_KEY = (os.environ.get("SIFTFLOW_OPENAI_API_KEY") or os.environ.get("OPENAI_API_KEY") or "").strip()
 IMAGE_MODEL = (os.environ.get("SIFTFLOW_IMAGE_MODEL") or "gpt-image-2.5-flare").strip()
+ELEVENLABS_API_KEY = (os.environ.get("SIFTFLOW_ELEVENLABS_API_KEY") or os.environ.get("ELEVENLABS_API_KEY") or "").strip()
+ELEVENLABS_MODEL = (os.environ.get("SIFTFLOW_ELEVENLABS_MODEL") or "eleven_multilingual_v2").strip()
+HEYGEN_API_KEY = (os.environ.get("SIFTFLOW_HEYGEN_API_KEY") or os.environ.get("HEYGEN_API_KEY") or "").strip()
 APP_URL = (os.environ.get("SIFTFLOW_APP_URL") or "https://siftflow-e7oj.onrender.com").strip().rstrip("/")
 CLAUDE_MODEL = (os.environ.get("SIFTFLOW_CLAUDE_MODEL") or "claude-sonnet-5-5").strip()
 DEEPSEEK_MODEL = (os.environ.get("SIFTFLOW_DEEPSEEK_MODEL") or "deepseek-chat").strip()
 FREE_CREDITS = int(os.environ.get("SIFTFLOW_FREE_CREDITS") or 20)
 
 # Credits each job costs the customer (1 credit is about 10 cents).
-CREDITS = {"write": 2, "research": 2, "image": 3}
+CREDITS = {"write": 2, "research": 2, "image": 3, "voice": 5, "video": 50}
+# Voice and video are priced per started minute of script (about 900 characters a minute).
+PER_MINUTE = {"voice", "video"}
+CHARS_PER_MINUTE = 900
+MAX_VIDEO_CHARS = 1800   # about 2 minutes, to keep video costs in check
+
+
+def job_price(kind: str, text: str) -> int:
+    if kind in PER_MINUTE:
+        minutes = max(1, -(-len(text) // CHARS_PER_MINUTE))
+        return CREDITS[kind] * minutes
+    return CREDITS[kind]
 
 # Credit packs sold through Stripe (one-time payments): key -> (credits, price in cents, label).
 PACKS = {
@@ -175,7 +191,66 @@ async def ask_image(prompt: str, user_id: str = "", job_id: str = "") -> tuple[s
     return f"{_ctx['url']}/storage/v1/object/public/siftflow/{path}", 4.2
 
 
-ROUTES = {"write": ("claude", ask_claude), "research": ("deepseek", ask_deepseek), "image": ("chatgpt", ask_image)}
+async def save_file(path: str, data: bytes, mime: str) -> str:
+    headers = {k: v for k, v in _ctx["headers"]().items() if k.lower() != "content-type"}
+    async with httpx.AsyncClient(timeout=120) as client:
+        up = await client.post(f"{_ctx['url']}/storage/v1/object/siftflow/{path}", content=data,
+                               headers={**headers, "Content-Type": mime, "x-upsert": "true"})
+    if up.status_code >= 300:
+        _log().error("SiftFlow file upload failed (%s): %s", up.status_code, up.text[:200])
+        raise AIError("The result was made but couldn't be saved.")
+    return f"{_ctx['url']}/storage/v1/object/public/siftflow/{path}"
+
+
+async def ask_voice(prompt: str, user_id: str = "", job_id: str = "", voice_id: str = "") -> tuple[str, float]:
+    """Reads the script aloud with ElevenLabs and saves the MP3."""
+    if not ELEVENLABS_API_KEY:
+        raise AIError("Voiceovers aren't set up yet.")
+    voice_id = voice_id or "21m00Tcm4TlvDq8ikWAM"
+    async with httpx.AsyncClient(timeout=180) as client:
+        r = await client.post(f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}?output_format=mp3_44100_128",
+                              json={"text": prompt, "model_id": ELEVENLABS_MODEL},
+                              headers={"xi-api-key": ELEVENLABS_API_KEY, "Content-Type": "application/json"})
+    if r.status_code != 200:
+        _log().error("ElevenLabs refused (%s): %s", r.status_code, r.text[:300])
+        raise AIError("ElevenLabs couldn't make this voiceover.")
+    url = await save_file(f"{user_id}/{job_id}.mp3", r.content, "audio/mpeg")
+    return url, len(prompt) * 0.03   # rough cents
+
+
+async def start_video(prompt: str, avatar_id: str, voice_id: str) -> str:
+    """Asks HeyGen to start an avatar video. Returns HeyGen's video id."""
+    if not HEYGEN_API_KEY:
+        raise AIError("Avatar videos aren't set up yet.")
+    if not (avatar_id and voice_id):
+        raise AIError("Pick an avatar and a voice first.")
+    async with httpx.AsyncClient(timeout=60) as client:
+        r = await client.post("https://api.heygen.com/v2/video/generate", json={
+            "video_inputs": [{
+                "character": {"type": "avatar", "avatar_id": avatar_id, "avatar_style": "normal"},
+                "voice": {"type": "text", "input_text": prompt, "voice_id": voice_id},
+            }],
+            "dimension": {"width": 1280, "height": 720},
+        }, headers={"X-Api-Key": HEYGEN_API_KEY, "Content-Type": "application/json"})
+    data = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
+    vid = (data.get("data") or {}).get("video_id")
+    if r.status_code != 200 or not vid:
+        _log().error("HeyGen refused (%s): %s", r.status_code, r.text[:300])
+        raise AIError("HeyGen couldn't start this video.")
+    return vid
+
+
+async def check_video(video_id: str) -> dict:
+    async with httpx.AsyncClient(timeout=30) as client:
+        r = await client.get(f"https://api.heygen.com/v1/video_status.get?video_id={video_id}",
+                             headers={"X-Api-Key": HEYGEN_API_KEY})
+    return (r.json() or {}).get("data") or {} if r.status_code == 200 else {}
+
+
+ROUTES = {"write": ("claude", ask_claude), "research": ("deepseek", ask_deepseek), "image": ("chatgpt", ask_image),
+          "voice": ("elevenlabs", ask_voice), "video": ("heygen", None)}
+
+_OPTIONS_CACHE = {"at": 0.0, "data": None}
 
 
 
@@ -192,14 +267,17 @@ class ClaimRequest(BaseModel):
 
 
 class JobRequest(BaseModel):
-    kind: str = Field(..., pattern="^(write|research|image)$")
+    kind: str = Field(..., pattern="^(write|research|image|voice|video)$")
     prompt: str = Field(..., min_length=3, max_length=MAX_PROMPT)
+    voice_id: str = Field(default="", pattern="^[A-Za-z0-9_-]{0,80}$")
+    avatar_id: str = Field(default="", pattern="^[A-Za-z0-9_.-]{0,120}$")
 
 
 def register(app, *, account_user, auth_headers, supabase_url, logger):
     _ctx.update(account_user=account_user, headers=auth_headers, url=supabase_url, logger=logger)
-    logger.info("SiftFlow config: claude key set=%s, deepseek key set=%s, openai key set=%s",
-                bool(ANTHROPIC_API_KEY), bool(DEEPSEEK_API_KEY), bool(OPENAI_API_KEY))
+    logger.info("SiftFlow config: claude=%s deepseek=%s openai=%s elevenlabs=%s heygen=%s",
+                bool(ANTHROPIC_API_KEY), bool(DEEPSEEK_API_KEY), bool(OPENAI_API_KEY),
+                bool(ELEVENLABS_API_KEY), bool(HEYGEN_API_KEY))
 
     @app.get("/api/sf/me")
     async def sf_me(authorization: str = Header(default="")):
@@ -260,9 +338,11 @@ def register(app, *, account_user, auth_headers, supabase_url, logger):
         user = await current_user(authorization)
         await rpc("sf_ensure_account", {"p_user": user["id"], "p_free": FREE_CREDITS})
         ai_name, run = ROUTES[req.kind]
-        price = CREDITS[req.kind]
-        job_id = str(uuid.uuid4())
         prompt = req.prompt.strip()
+        if req.kind == "video" and len(prompt) > MAX_VIDEO_CHARS:
+            raise HTTPException(status_code=400, detail=f"Keep video scripts under {MAX_VIDEO_CHARS} characters (about 2 minutes).")
+        price = job_price(req.kind, prompt)
+        job_id = str(uuid.uuid4())
         await db_insert("sf_jobs", {"id": job_id, "user_id": user["id"], "kind": req.kind, "ai": ai_name,
                                     "prompt": prompt, "credits": price})
         balance = await rpc("sf_charge", {"p_user": user["id"], "p_amount": price, "p_job": job_id, "p_reason": req.kind})
@@ -271,8 +351,21 @@ def register(app, *, account_user, auth_headers, supabase_url, logger):
                                                 "finished_at": _now()})
             raise HTTPException(status_code=402, detail=f"You need {price} credits for this. Top up to keep going.")
         started = time.time()
+        if req.kind == "video":
+            try:
+                vid = await start_video(prompt, req.avatar_id, req.voice_id)
+            except (AIError, httpx.HTTPError, ValueError) as e:
+                await rpc("sf_credit", {"p_user": user["id"], "p_amount": price, "p_job": job_id, "p_reason": "refund"})
+                msg = str(e) if isinstance(e, AIError) else "HeyGen didn't answer."
+                await db_update("sf_jobs", job_id, {"status": "failed", "error": msg[:300], "credits": 0, "finished_at": _now()})
+                raise HTTPException(status_code=502, detail=f"{msg} Your credits were given back.")
+            await db_update("sf_jobs", job_id, {"external_id": vid})
+            return {"id": job_id, "kind": "video", "ai": ai_name, "status": "running", "result": None, "credits": balance}
         try:
-            text, cost = await run(prompt, user["id"], job_id)
+            if req.kind == "voice":
+                text, cost = await ask_voice(prompt, user["id"], job_id, req.voice_id)
+            else:
+                text, cost = await run(prompt, user["id"], job_id)
         except (AIError, httpx.HTTPError, KeyError, ValueError, IndexError) as e:
             await rpc("sf_credit", {"p_user": user["id"], "p_amount": price, "p_job": job_id, "p_reason": "refund"})
             msg = str(e) if isinstance(e, AIError) else f"{ai_name.title()} took too long or didn't answer."
@@ -281,11 +374,81 @@ def register(app, *, account_user, auth_headers, supabase_url, logger):
         await db_update("sf_jobs", job_id, {"status": "done", "result": text, "cost_cents": round(cost, 4),
                                             "finished_at": _now()})
         logger.info("SiftFlow job %s (%s via %s) done in %.1fs", job_id[:8], req.kind, ai_name, time.time() - started)
-        return {"id": job_id, "kind": req.kind, "ai": ai_name, "result": text, "credits": balance}
+        return {"id": job_id, "kind": req.kind, "ai": ai_name, "status": "done", "result": text, "credits": balance}
+
+    @app.get("/api/sf/jobs/{job_id}")
+    async def sf_job(job_id: str, authorization: str = Header(default="")):
+        """A job's state. For a running video, checks HeyGen and saves the finished video."""
+        user = await current_user(authorization)
+        try:
+            uuid.UUID(job_id)
+        except ValueError:
+            raise HTTPException(status_code=404, detail="Not found.")
+        rows = await db_select(f"sf_jobs?id=eq.{job_id}&user_id=eq.{user['id']}"
+                               "&select=id,kind,ai,prompt,status,result,error,credits,external_id,created_at")
+        if not rows:
+            raise HTTPException(status_code=404, detail="Not found.")
+        job = rows[0]
+        if job["status"] == "running" and job["kind"] == "video" and job.get("external_id"):
+            st = await check_video(job["external_id"])
+            status = st.get("status")
+            if status == "completed" and st.get("video_url"):
+                try:
+                    async with httpx.AsyncClient(timeout=300, follow_redirects=True) as client:
+                        mp4 = (await client.get(st["video_url"])).content
+                    url = await save_file(f"{user['id']}/{job_id}.mp4", mp4, "video/mp4")
+                except (AIError, httpx.HTTPError):
+                    url = st["video_url"]   # HeyGen's own link (expires after a while)
+                await db_update("sf_jobs", job_id, {"status": "done", "result": url, "finished_at": _now(),
+                                                    "cost_cents": round(job["credits"] * 3.3, 4)})
+                job.update(status="done", result=url)
+            elif status == "failed":
+                err = st.get("error") or {}
+                msg = (err.get("message") if isinstance(err, dict) else str(err)) or "HeyGen couldn't make this video."
+                await rpc("sf_credit", {"p_user": user["id"], "p_amount": job["credits"], "p_job": job_id, "p_reason": "refund"})
+                await db_update("sf_jobs", job_id, {"status": "failed", "error": msg[:300], "credits": 0, "finished_at": _now()})
+                job.update(status="failed", error=f"{msg} Your credits were given back.")
+        job.pop("external_id", None)
+        return job
+
+    @app.get("/api/sf/options")
+    async def sf_options(authorization: str = Header(default="")):
+        """Voices and avatars to pick from (cached for an hour)."""
+        await current_user(authorization)
+        if _OPTIONS_CACHE["data"] and time.time() - _OPTIONS_CACHE["at"] < 3600:
+            return _OPTIONS_CACHE["data"]
+        out = {"voices": [], "avatars": [], "heygen_voices": []}
+        async with httpx.AsyncClient(timeout=30) as client:
+            if ELEVENLABS_API_KEY:
+                try:
+                    r = await client.get("https://api.elevenlabs.io/v1/voices", headers={"xi-api-key": ELEVENLABS_API_KEY})
+                    for v in (r.json().get("voices") or [])[:60]:
+                        labels = v.get("labels") or {}
+                        out["voices"].append({"id": v.get("voice_id"), "name": v.get("name"),
+                                              "info": " · ".join(x for x in [labels.get("gender"), labels.get("accent")] if x)})
+                except (httpx.HTTPError, ValueError):
+                    logger.error("SiftFlow couldn't list ElevenLabs voices")
+            if HEYGEN_API_KEY:
+                try:
+                    r = await client.get("https://api.heygen.com/v2/avatars", headers={"X-Api-Key": HEYGEN_API_KEY})
+                    for a in ((r.json().get("data") or {}).get("avatars") or [])[:80]:
+                        out["avatars"].append({"id": a.get("avatar_id"), "name": a.get("avatar_name"),
+                                               "image": a.get("preview_image_url")})
+                    r = await client.get("https://api.heygen.com/v2/voices", headers={"X-Api-Key": HEYGEN_API_KEY})
+                    for v in ((r.json().get("data") or {}).get("voices") or []):
+                        if (v.get("language") or "").lower().startswith("english"):
+                            out["heygen_voices"].append({"id": v.get("voice_id"), "name": v.get("name"),
+                                                         "info": v.get("gender") or ""})
+                    out["heygen_voices"] = out["heygen_voices"][:80]
+                except (httpx.HTTPError, ValueError):
+                    logger.error("SiftFlow couldn't list HeyGen avatars/voices")
+        if out["voices"] or out["avatars"]:
+            _OPTIONS_CACHE.update(at=time.time(), data=out)
+        return out
 
     @app.get("/api/sf/library")
     async def sf_library(authorization: str = Header(default="")):
         user = await current_user(authorization)
-        rows = await db_select(f"sf_jobs?user_id=eq.{user['id']}&status=eq.done"
-                               "&select=id,kind,ai,prompt,result,created_at&order=created_at.desc&limit=60")
+        rows = await db_select(f"sf_jobs?user_id=eq.{user['id']}&status=in.(done,running)"
+                               "&select=id,kind,ai,prompt,result,status,created_at&order=created_at.desc&limit=60")
         return {"items": rows}
