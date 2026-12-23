@@ -218,33 +218,79 @@ async def ask_voice(prompt: str, user_id: str = "", job_id: str = "", voice_id: 
     return url, len(prompt) * 0.03   # rough cents
 
 
+def _hg_list(payload, keys):
+    """Finds the list inside a HeyGen answer, whatever the API version calls it."""
+    data = payload.get("data", payload) if isinstance(payload, dict) else payload
+    if isinstance(data, list):
+        return data
+    if isinstance(data, dict):
+        for k in keys:
+            if isinstance(data.get(k), list):
+                return data[k]
+    return []
+
+
+def _first(d: dict, *names):
+    for n in names:
+        if d.get(n):
+            return d[n]
+    return None
+
+
 async def start_video(prompt: str, avatar_id: str, voice_id: str) -> str:
-    """Asks HeyGen to start an avatar video. Returns HeyGen's video id."""
+    """Asks HeyGen to start an avatar video (API v3, then v2). Returns HeyGen's video id."""
     if not HEYGEN_API_KEY:
         raise AIError("Avatar videos aren't set up yet.")
-    if not (avatar_id and voice_id):
-        raise AIError("Pick an avatar and a voice first.")
+    if not avatar_id:
+        raise AIError("Pick an avatar first.")
+    hdr = {"X-Api-Key": HEYGEN_API_KEY, "Content-Type": "application/json"}
     async with httpx.AsyncClient(timeout=60) as client:
+        body = {"type": "avatar", "avatar_id": avatar_id, "script": prompt, "resolution": "720p", "aspect_ratio": "16:9"}
+        if voice_id:
+            body["voice_id"] = voice_id
+        r = await client.post("https://api.heygen.com/v3/videos", json=body, headers=hdr)
+        vid = None
+        try:
+            vid = _first((r.json() or {}).get("data") or {}, "video_id", "id")
+        except ValueError:
+            pass
+        if r.status_code < 300 and vid:
+            return f"v3:{vid}"
+        _log().error("HeyGen v3 refused (%s): %s", r.status_code, r.text[:300])
+        if r.status_code in (400, 402, 403) and "balance" in r.text.lower():
+            raise AIError("HeyGen's API balance is empty. Add funds on the HeyGen Platform.")
         r = await client.post("https://api.heygen.com/v2/video/generate", json={
             "video_inputs": [{
                 "character": {"type": "avatar", "avatar_id": avatar_id, "avatar_style": "normal"},
                 "voice": {"type": "text", "input_text": prompt, "voice_id": voice_id},
             }],
             "dimension": {"width": 1280, "height": 720},
-        }, headers={"X-Api-Key": HEYGEN_API_KEY, "Content-Type": "application/json"})
-    data = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
-    vid = (data.get("data") or {}).get("video_id")
+        }, headers=hdr)
+    try:
+        vid = ((r.json() or {}).get("data") or {}).get("video_id")
+    except ValueError:
+        vid = None
     if r.status_code != 200 or not vid:
-        _log().error("HeyGen refused (%s): %s", r.status_code, r.text[:300])
+        _log().error("HeyGen v2 refused (%s): %s", r.status_code, r.text[:300])
         raise AIError("HeyGen couldn't start this video.")
     return vid
 
 
 async def check_video(video_id: str) -> dict:
+    """Returns {"status": ..., "video_url": ..., "error": ...} for a HeyGen video."""
+    hdr = {"X-Api-Key": HEYGEN_API_KEY}
     async with httpx.AsyncClient(timeout=30) as client:
-        r = await client.get(f"https://api.heygen.com/v1/video_status.get?video_id={video_id}",
-                             headers={"X-Api-Key": HEYGEN_API_KEY})
-    return (r.json() or {}).get("data") or {} if r.status_code == 200 else {}
+        if video_id.startswith("v3:"):
+            r = await client.get(f"https://api.heygen.com/v3/videos/{video_id[3:]}", headers=hdr)
+        else:
+            r = await client.get(f"https://api.heygen.com/v1/video_status.get?video_id={video_id}", headers=hdr)
+    if r.status_code != 200:
+        _log().error("HeyGen status check failed (%s): %s", r.status_code, r.text[:200])
+        return {}
+    d = (r.json() or {}).get("data") or {}
+    return {"status": (d.get("status") or "").lower(),
+            "video_url": _first(d, "video_url", "url", "output_url", "download_url"),
+            "error": d.get("error") or d.get("failure_message")}
 
 
 ROUTES = {"write": ("claude", ask_claude), "research": ("deepseek", ask_deepseek), "image": ("chatgpt", ask_image),
@@ -429,17 +475,32 @@ def register(app, *, account_user, auth_headers, supabase_url, logger):
                 except (httpx.HTTPError, ValueError):
                     logger.error("SiftFlow couldn't list ElevenLabs voices")
             if HEYGEN_API_KEY:
+                hdr = {"X-Api-Key": HEYGEN_API_KEY}
                 try:
-                    r = await client.get("https://api.heygen.com/v2/avatars", headers={"X-Api-Key": HEYGEN_API_KEY})
-                    for a in ((r.json().get("data") or {}).get("avatars") or [])[:80]:
-                        out["avatars"].append({"id": a.get("avatar_id"), "name": a.get("avatar_name"),
-                                               "image": a.get("preview_image_url")})
-                    r = await client.get("https://api.heygen.com/v2/voices", headers={"X-Api-Key": HEYGEN_API_KEY})
-                    for v in ((r.json().get("data") or {}).get("voices") or []):
-                        if (v.get("language") or "").lower().startswith("english"):
-                            out["heygen_voices"].append({"id": v.get("voice_id"), "name": v.get("name"),
+                    for url in ("https://api.heygen.com/v3/avatars", "https://api.heygen.com/v2/avatars"):
+                        r = await client.get(url, headers=hdr)
+                        items = _hg_list(r.json(), ("avatars", "items", "data", "looks")) if r.status_code == 200 else []
+                        if items:
+                            break
+                        logger.error("SiftFlow HeyGen avatars (%s) %s: %s", url.split("/")[3], r.status_code, r.text[:200])
+                    for a in items[:80]:
+                        aid = _first(a, "avatar_id", "id", "look_id")
+                        if aid:
+                            out["avatars"].append({"id": aid, "name": _first(a, "avatar_name", "name") or aid,
+                                                   "image": _first(a, "preview_image_url", "image_url", "preview_image", "thumbnail_url")})
+                    for url in ("https://api.heygen.com/v3/voices", "https://api.heygen.com/v2/voices"):
+                        r = await client.get(url, headers=hdr)
+                        items = _hg_list(r.json(), ("voices", "items", "data", "list")) if r.status_code == 200 else []
+                        if items:
+                            break
+                        logger.error("SiftFlow HeyGen voices (%s) %s: %s", url.split("/")[3], r.status_code, r.text[:200])
+                    english = [v for v in items if "english" in str(v.get("language") or v.get("locale") or "en").lower()
+                               or str(v.get("locale") or "").lower().startswith("en")]
+                    for v in (english or items)[:80]:
+                        vid = _first(v, "voice_id", "id")
+                        if vid:
+                            out["heygen_voices"].append({"id": vid, "name": _first(v, "name", "display_name") or vid,
                                                          "info": v.get("gender") or ""})
-                    out["heygen_voices"] = out["heygen_voices"][:80]
                 except (httpx.HTTPError, ValueError):
                     logger.error("SiftFlow couldn't list HeyGen avatars/voices")
         if out["voices"] or out["avatars"]:
