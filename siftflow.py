@@ -8,6 +8,8 @@ Database: sf_accounts, sf_jobs, sf_ledger + sf_ensure_account / sf_charge / sf_c
 Render settings (cashcow-reviews-api > Environment):
   SIFTFLOW_ANTHROPIC_API_KEY   Claude, SiftFlow's own key (falls back to ANTHROPIC_API_KEY)
   DEEPSEEK_API_KEY    DeepSeek research
+  SIFTFLOW_OPENAI_API_KEY   ChatGPT images (falls back to OPENAI_API_KEY)
+  STRIPE_SECRET_KEY   credit packs (shared with CashCow)
 Optional: SIFTFLOW_CLAUDE_MODEL, SIFTFLOW_DEEPSEEK_MODEL, SIFTFLOW_FREE_CREDITS
 """
 
@@ -23,12 +25,23 @@ from pydantic import BaseModel, Field
 # SiftFlow's own Claude key when set (so its spending shows separately), else the shared CashCow key.
 ANTHROPIC_API_KEY = (os.environ.get("SIFTFLOW_ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_API_KEY") or "").strip()
 DEEPSEEK_API_KEY = (os.environ.get("DEEPSEEK_API_KEY") or "").strip()
+OPENAI_API_KEY = (os.environ.get("SIFTFLOW_OPENAI_API_KEY") or os.environ.get("OPENAI_API_KEY") or "").strip()
+IMAGE_MODEL = (os.environ.get("SIFTFLOW_IMAGE_MODEL") or "gpt-image-1").strip()
+APP_URL = (os.environ.get("SIFTFLOW_APP_URL") or "https://siftflow-e7oj.onrender.com").strip().rstrip("/")
 CLAUDE_MODEL = (os.environ.get("SIFTFLOW_CLAUDE_MODEL") or "claude-sonnet-5-5").strip()
 DEEPSEEK_MODEL = (os.environ.get("SIFTFLOW_DEEPSEEK_MODEL") or "deepseek-chat").strip()
 FREE_CREDITS = int(os.environ.get("SIFTFLOW_FREE_CREDITS") or 20)
 
 # Credits each job costs the customer (1 credit is about 10 cents).
-CREDITS = {"write": 2, "research": 2}
+CREDITS = {"write": 2, "research": 2, "image": 3}
+
+# Credit packs sold through Stripe (one-time payments): key -> (credits, price in cents, label).
+PACKS = {
+    "starter": (120, 999, "SiftFlow Starter: 120 credits"),
+    "creator": (350, 2499, "SiftFlow Creator: 350 credits"),
+    "pro": (800, 4999, "SiftFlow Pro: 800 credits"),
+    "topup": (100, 1199, "SiftFlow Top-up: 100 credits"),
+}
 MAX_PROMPT = 4000
 
 _ctx = {}
@@ -96,7 +109,7 @@ class AIError(Exception):
     pass
 
 
-async def ask_claude(prompt: str) -> tuple[str, float]:
+async def ask_claude(prompt: str, user_id: str = "", job_id: str = "") -> tuple[str, float]:
     if not ANTHROPIC_API_KEY:
         raise AIError("Claude isn't set up yet.")
     async with httpx.AsyncClient(timeout=120) as client:
@@ -115,7 +128,7 @@ async def ask_claude(prompt: str) -> tuple[str, float]:
     return text, cost
 
 
-async def ask_deepseek(prompt: str) -> tuple[str, float]:
+async def ask_deepseek(prompt: str, user_id: str = "", job_id: str = "") -> tuple[str, float]:
     if not DEEPSEEK_API_KEY:
         raise AIError("DeepSeek isn't set up yet.")
     async with httpx.AsyncClient(timeout=180) as client:
@@ -133,7 +146,32 @@ async def ask_deepseek(prompt: str) -> tuple[str, float]:
     return text, cost
 
 
-ROUTES = {"write": ("claude", ask_claude), "research": ("deepseek", ask_deepseek)}
+async def ask_image(prompt: str, user_id: str = "", job_id: str = "") -> tuple[str, float]:
+    """Makes one image with OpenAI, saves it in SiftFlow's storage and returns its link."""
+    import base64
+    if not OPENAI_API_KEY:
+        raise AIError("Images aren't set up yet.")
+    async with httpx.AsyncClient(timeout=180) as client:
+        r = await client.post("https://api.openai.com/v1/images/generations", json={
+            "model": IMAGE_MODEL, "prompt": prompt, "size": "1024x1024", "quality": "medium", "n": 1,
+        }, headers={"Authorization": f"Bearer {OPENAI_API_KEY}", "Content-Type": "application/json"})
+        if r.status_code != 200:
+            _log().error("OpenAI image refused (%s): %s", r.status_code, r.text[:300])
+            if r.status_code == 400 and "safety" in r.text.lower():
+                raise AIError("That image request was blocked by the safety rules. Try different wording.")
+            raise AIError("ChatGPT couldn't make this image.")
+        png = base64.b64decode(r.json()["data"][0]["b64_json"])
+        path = f"{user_id}/{job_id}.png"
+        headers = {k: v for k, v in _ctx["headers"]().items() if k.lower() != "content-type"}
+        up = await client.post(f"{_ctx['url']}/storage/v1/object/siftflow/{path}", content=png,
+                               headers={**headers, "Content-Type": "image/png", "x-upsert": "true"})
+        if up.status_code >= 300:
+            _log().error("SiftFlow image upload failed (%s): %s", up.status_code, up.text[:200])
+            raise AIError("The image was made but couldn't be saved.")
+    return f"{_ctx['url']}/storage/v1/object/public/siftflow/{path}", 4.2
+
+
+ROUTES = {"write": ("claude", ask_claude), "research": ("deepseek", ask_deepseek), "image": ("chatgpt", ask_image)}
 
 
 
@@ -141,20 +179,77 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+class CheckoutRequest(BaseModel):
+    pack: str = Field(..., pattern="^(starter|creator|pro|topup)$")
+
+
+class ClaimRequest(BaseModel):
+    session_id: str = Field(..., min_length=10, max_length=200)
+
+
 class JobRequest(BaseModel):
-    kind: str = Field(..., pattern="^(write|research)$")
+    kind: str = Field(..., pattern="^(write|research|image)$")
     prompt: str = Field(..., min_length=3, max_length=MAX_PROMPT)
 
 
 def register(app, *, account_user, auth_headers, supabase_url, logger):
     _ctx.update(account_user=account_user, headers=auth_headers, url=supabase_url, logger=logger)
-    logger.info("SiftFlow config: claude key set=%s, deepseek key set=%s", bool(ANTHROPIC_API_KEY), bool(DEEPSEEK_API_KEY))
+    logger.info("SiftFlow config: claude key set=%s, deepseek key set=%s, openai key set=%s",
+                bool(ANTHROPIC_API_KEY), bool(DEEPSEEK_API_KEY), bool(OPENAI_API_KEY))
 
     @app.get("/api/sf/me")
     async def sf_me(authorization: str = Header(default="")):
         user = await current_user(authorization)
         credits = await rpc("sf_ensure_account", {"p_user": user["id"], "p_free": FREE_CREDITS})
-        return {"email": user.get("email", ""), "credits": credits, "prices": CREDITS}
+        packs = {k: {"credits": c, "price": p, "label": l} for k, (c, p, l) in PACKS.items()}
+        return {"email": user.get("email", ""), "credits": credits, "prices": CREDITS, "packs": packs}
+
+    @app.post("/api/sf/checkout")
+    async def sf_checkout(req: CheckoutRequest, authorization: str = Header(default="")):
+        import asyncio
+        import stripe
+        user = await current_user(authorization)
+        credits, price, label = PACKS[req.pack]
+        if not stripe.api_key:
+            raise HTTPException(status_code=503, detail="Buying credits isn't switched on yet.")
+        try:
+            session = await asyncio.to_thread(
+                stripe.checkout.Session.create,
+                mode="payment",
+                line_items=[{"quantity": 1, "price_data": {"currency": "usd", "unit_amount": price,
+                                                           "product_data": {"name": label}}}],
+                customer_email=user.get("email") or None,
+                client_reference_id=user["id"],
+                metadata={"app": "siftflow", "user_id": user["id"], "credits": str(credits), "pack": req.pack},
+                success_url=f"{APP_URL}/?sf_session={{CHECKOUT_SESSION_ID}}",
+                cancel_url=f"{APP_URL}/?sf_cancel=1",
+            )
+        except stripe.error.StripeError as e:
+            logger.error("SiftFlow checkout failed: %s", e)
+            raise HTTPException(status_code=502, detail="Couldn't start checkout. Please try again.")
+        return {"url": session.url}
+
+    @app.post("/api/sf/claim")
+    async def sf_claim(req: ClaimRequest, authorization: str = Header(default="")):
+        import asyncio
+        import stripe
+        user = await current_user(authorization)
+        try:
+            s = await asyncio.to_thread(stripe.checkout.Session.retrieve, req.session_id)
+        except stripe.error.StripeError:
+            raise HTTPException(status_code=404, detail="We couldn't find that payment.")
+        md = s.get("metadata") or {}
+        if md.get("app") != "siftflow" or md.get("user_id") != user["id"]:
+            raise HTTPException(status_code=403, detail="That payment belongs to a different account.")
+        if s.get("payment_status") != "paid":
+            raise HTTPException(status_code=402, detail="That payment hasn't gone through yet.")
+        added = int(md.get("credits") or 0)
+        balance = await rpc("sf_add_purchase", {"p_user": user["id"], "p_amount": added, "p_session": req.session_id})
+        if balance == -1:
+            credits = await rpc("sf_ensure_account", {"p_user": user["id"], "p_free": FREE_CREDITS})
+            return {"credits": credits, "added": 0}
+        logger.info("SiftFlow purchase: %s credits for user %s", added, user["id"][:8])
+        return {"credits": balance, "added": added}
 
     @app.post("/api/sf/jobs")
     async def sf_create_job(req: JobRequest, authorization: str = Header(default="")):
@@ -173,7 +268,7 @@ def register(app, *, account_user, auth_headers, supabase_url, logger):
             raise HTTPException(status_code=402, detail=f"You need {price} credits for this. Top up to keep going.")
         started = time.time()
         try:
-            text, cost = await run(prompt)
+            text, cost = await run(prompt, user["id"], job_id)
         except (AIError, httpx.HTTPError, KeyError, ValueError, IndexError) as e:
             await rpc("sf_credit", {"p_user": user["id"], "p_amount": price, "p_job": job_id, "p_reason": "refund"})
             msg = str(e) if isinstance(e, AIError) else f"{ai_name.title()} took too long or didn't answer."
@@ -188,5 +283,5 @@ def register(app, *, account_user, auth_headers, supabase_url, logger):
     async def sf_library(authorization: str = Header(default="")):
         user = await current_user(authorization)
         rows = await db_select(f"sf_jobs?user_id=eq.{user['id']}&status=eq.done"
-                               "&select=id,kind,ai,prompt,result,created_at&order=created_at.desc&limit=50")
+                               "&select=id,kind,ai,prompt,result,created_at&order=created_at.desc&limit=60")
         return {"items": rows}
