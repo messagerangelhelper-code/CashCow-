@@ -11,6 +11,7 @@ Render settings (cashcow-reviews-api > Environment):
   SIFTFLOW_OPENAI_API_KEY   ChatGPT images (falls back to OPENAI_API_KEY)
   SIFTFLOW_ELEVENLABS_API_KEY   ElevenLabs voiceovers
   SIFTFLOW_HEYGEN_API_KEY   HeyGen avatar videos
+  SIFTFLOW_FAL_KEY    fal.ai: Kling and Veo scenes, Nano Banana images, music
   STRIPE_SECRET_KEY   credit packs (shared with CashCow)
 Optional: SIFTFLOW_CLAUDE_MODEL, SIFTFLOW_DEEPSEEK_MODEL, SIFTFLOW_FREE_CREDITS
 """
@@ -34,6 +35,15 @@ ELEVENLABS_MODEL = (os.environ.get("SIFTFLOW_ELEVENLABS_MODEL") or "eleven_multi
 HEYGEN_API_KEY = (os.environ.get("SIFTFLOW_HEYGEN_API_KEY") or os.environ.get("HEYGEN_API_KEY") or "").strip()
 # SiftFlow's own Stripe key (e.g. a test key while testing); falls back to the CashCow key.
 SIFTFLOW_STRIPE_KEY = (os.environ.get("SIFTFLOW_STRIPE_KEY") or "").strip()
+FAL_KEY = (os.environ.get("SIFTFLOW_FAL_KEY") or os.environ.get("FAL_KEY") or "").strip()
+# fal.ai model ids (change on Render without a code update when fal releases new versions).
+FAL_MODELS = {
+    "kling": (os.environ.get("SIFTFLOW_FAL_KLING") or "fal-ai/kling-video/v3/pro/image-to-video").strip(),
+    "veo": (os.environ.get("SIFTFLOW_FAL_VEO") or "fal-ai/veo3.1/fast/image-to-video").strip(),
+    "nano": (os.environ.get("SIFTFLOW_FAL_NANO") or "fal-ai/nano-banana-pro").strip(),
+    "nano_edit": (os.environ.get("SIFTFLOW_FAL_NANO_EDIT") or "fal-ai/nano-banana-pro/edit").strip(),
+    "music": (os.environ.get("SIFTFLOW_FAL_MUSIC") or "fal-ai/elevenlabs/music").strip(),
+}
 APP_URL = (os.environ.get("SIFTFLOW_APP_URL") or "https://siftflow-e7oj.onrender.com").strip().rstrip("/")
 CLAUDE_MODEL = (os.environ.get("SIFTFLOW_CLAUDE_MODEL") or "claude-sonnet-5-5").strip()
 DEEPSEEK_MODEL = (os.environ.get("SIFTFLOW_DEEPSEEK_MODEL") or "deepseek-chat").strip()
@@ -47,7 +57,19 @@ CHARS_PER_MINUTE = 900
 MAX_VIDEO_CHARS = 1800   # about 2 minutes, to keep video costs in check
 
 
-def job_price(kind: str, text: str) -> int:
+# Cinematic and fal.ai prices (estimates at about 3x our cost; tune from the admin numbers).
+SCENE_CREDITS = {("kling", 5): 25, ("kling", 10): 50, ("veo", 8): 60}
+NANO_CREDITS = 5
+MUSIC_CREDITS = {30: 8, 60: 15, 120: 30}
+
+
+def job_price(kind: str, text: str, model: str = "", duration: int = 0, engine: str = "") -> int:
+    if kind == "scene":
+        return SCENE_CREDITS.get((model, duration), 60)
+    if kind == "music":
+        return MUSIC_CREDITS.get(duration, 15)
+    if kind == "image" and engine == "nano":
+        return NANO_CREDITS
     if kind in PER_MINUTE:
         minutes = max(1, -(-len(text) // CHARS_PER_MINUTE))
         return CREDITS[kind] * minutes
@@ -295,8 +317,73 @@ async def check_video(video_id: str) -> dict:
             "error": d.get("error") or d.get("failure_message")}
 
 
+# ---------------------------------------------------------------- fal.ai (Kling, Veo, Nano Banana, music)
+
+FAL_QUEUE = "https://queue.fal.run"
+
+
+async def fal_submit(model: str, payload: dict, fallback: dict | None = None) -> str:
+    """Puts a job in fal's queue. Returns an id that holds the status and result links."""
+    if not FAL_KEY:
+        raise AIError("Cinematic tools aren't set up yet.")
+    hdr = {"Authorization": f"Key {FAL_KEY}", "Content-Type": "application/json"}
+    async with httpx.AsyncClient(timeout=60) as client:
+        r = await client.post(f"{FAL_QUEUE}/{model}", json=payload, headers=hdr)
+        if r.status_code == 422 and fallback is not None:
+            _log().error("fal %s rejected settings, retrying plain: %s", model, r.text[:200])
+            r = await client.post(f"{FAL_QUEUE}/{model}", json=fallback, headers=hdr)
+    try:
+        data = r.json()
+    except ValueError:
+        data = {}
+    if r.status_code >= 300 or not data.get("status_url"):
+        _log().error("fal %s refused (%s): %s", model, r.status_code, r.text[:300])
+        if r.status_code in (401, 403) and "balance" in r.text.lower():
+            raise AIError("The fal.ai balance is empty. Add funds on fal.ai.")
+        raise AIError("The cinematic AI couldn't start this one.")
+    return f"fal|{data['status_url']}|{data['response_url']}"
+
+
+def _fal_url(result: dict):
+    for key in ("video", "audio", "audio_file", "image"):
+        v = result.get(key)
+        if isinstance(v, dict) and v.get("url"):
+            return v["url"]
+    for key in ("images", "videos"):
+        v = result.get(key)
+        if isinstance(v, list) and v and isinstance(v[0], dict) and v[0].get("url"):
+            return v[0]["url"]
+    return None
+
+
+async def fal_check(external: str) -> dict:
+    _, status_url, response_url = external.split("|", 2)
+    hdr = {"Authorization": f"Key {FAL_KEY}"}
+    async with httpx.AsyncClient(timeout=60) as client:
+        r = await client.get(status_url, headers=hdr)
+        if r.status_code >= 300:
+            _log().error("fal status failed (%s): %s", r.status_code, r.text[:200])
+            return {}
+        status = (r.json() or {}).get("status", "")
+        if status != "COMPLETED":
+            return {"status": "running"}
+        r = await client.get(response_url, headers=hdr)
+    try:
+        result = r.json() or {}
+    except ValueError:
+        result = {}
+    url = _fal_url(result) if r.status_code < 300 else None
+    if not url:
+        detail = result.get("detail")
+        msg = detail[0].get("msg") if isinstance(detail, list) and detail and isinstance(detail[0], dict) else detail
+        _log().error("fal result had no file (%s): %s", r.status_code, str(result)[:300])
+        return {"status": "failed", "error": str(msg or "The AI couldn't finish this one.")[:200]}
+    return {"status": "completed", "video_url": url}
+
+
 ROUTES = {"write": ("claude", ask_claude), "research": ("deepseek", ask_deepseek), "image": ("chatgpt", ask_image),
-          "voice": ("elevenlabs", ask_voice), "video": ("heygen", None)}
+          "voice": ("elevenlabs", ask_voice), "video": ("heygen", None),
+          "scene": ("kling", None), "music": ("eleven-music", None)}
 
 _OPTIONS_CACHE = {"at": 0.0, "data": None}
 
@@ -304,6 +391,10 @@ _OPTIONS_CACHE = {"at": 0.0, "data": None}
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+class UploadRequest(BaseModel):
+    data: str = Field(..., min_length=50, max_length=12_000_000)   # a data: URL from the phone
 
 
 class CheckoutRequest(BaseModel):
@@ -315,24 +406,30 @@ class ClaimRequest(BaseModel):
 
 
 class JobRequest(BaseModel):
-    kind: str = Field(..., pattern="^(write|research|image|voice|video)$")
+    kind: str = Field(..., pattern="^(write|research|image|voice|video|scene|music)$")
     prompt: str = Field(..., min_length=3, max_length=MAX_PROMPT)
     voice_id: str = Field(default="", pattern="^[A-Za-z0-9_-]{0,80}$")
+    engine: str = Field(default="", pattern="^(|chatgpt|nano)$")
+    model: str = Field(default="", pattern="^(|kling|veo)$")
+    duration: int = Field(default=0, ge=0, le=120)
+    image_urls: list[str] = Field(default_factory=list, max_length=4)
     avatar_id: str = Field(default="", pattern="^[A-Za-z0-9_.-]{0,120}$")
 
 
 def register(app, *, account_user, auth_headers, supabase_url, logger):
     _ctx.update(account_user=account_user, headers=auth_headers, url=supabase_url, logger=logger)
-    logger.info("SiftFlow config: claude=%s deepseek=%s openai=%s elevenlabs=%s heygen=%s",
+    logger.info("SiftFlow config: claude=%s deepseek=%s openai=%s elevenlabs=%s heygen=%s fal=%s",
                 bool(ANTHROPIC_API_KEY), bool(DEEPSEEK_API_KEY), bool(OPENAI_API_KEY),
-                bool(ELEVENLABS_API_KEY), bool(HEYGEN_API_KEY))
+                bool(ELEVENLABS_API_KEY), bool(HEYGEN_API_KEY), bool(FAL_KEY))
 
     @app.get("/api/sf/me")
     async def sf_me(authorization: str = Header(default="")):
         user = await current_user(authorization)
         credits = await rpc("sf_ensure_account", {"p_user": user["id"], "p_free": FREE_CREDITS})
         packs = {k: {"credits": c, "price": p, "label": l} for k, (c, p, l) in PACKS.items()}
-        return {"email": user.get("email", ""), "credits": credits, "prices": CREDITS, "packs": packs}
+        prices = {**CREDITS, "nano": NANO_CREDITS, "scene": {f"{m}_{d}": c for (m, d), c in SCENE_CREDITS.items()},
+                  "music": MUSIC_CREDITS}
+        return {"email": user.get("email", ""), "credits": credits, "prices": prices, "packs": packs}
 
     @app.post("/api/sf/checkout")
     async def sf_checkout(req: CheckoutRequest, authorization: str = Header(default="")):
@@ -392,8 +489,28 @@ def register(app, *, account_user, auth_headers, supabase_url, logger):
         prompt = req.prompt.strip()
         if req.kind == "video" and len(prompt) > MAX_VIDEO_CHARS:
             raise HTTPException(status_code=400, detail=f"Keep video scripts under {MAX_VIDEO_CHARS} characters (about 2 minutes).")
-        price = job_price(req.kind, prompt)
+        own = f"{_ctx['url']}/storage/v1/object/public/siftflow/{user['id']}/"
+        if any(not u.startswith(own) for u in req.image_urls):
+            raise HTTPException(status_code=400, detail="Pick pictures from your own library.")
+        if req.kind == "scene":
+            if req.model not in ("kling", "veo"):
+                raise HTTPException(status_code=400, detail="Pick Kling or Veo.")
+            if not req.image_urls:
+                raise HTTPException(status_code=400, detail="Pick a starting picture for the scene.")
+            if req.model == "veo":
+                req.duration = 8
+            elif req.duration not in (5, 10):
+                req.duration = 5
+        if req.kind == "music" and req.duration not in (30, 60, 120):
+            req.duration = 60
+        price = job_price(req.kind, prompt, req.model, req.duration, req.engine)
         job_id = str(uuid.uuid4())
+        if req.kind == "scene":
+            ai_name = req.model
+        elif req.kind == "music":
+            ai_name = "eleven-music"
+        elif req.kind == "image" and req.engine == "nano":
+            ai_name = "nano-banana"
         await db_insert("sf_jobs", {"id": job_id, "user_id": user["id"], "kind": req.kind, "ai": ai_name,
                                     "prompt": prompt, "credits": price})
         balance = await rpc("sf_charge", {"p_user": user["id"], "p_amount": price, "p_job": job_id, "p_reason": req.kind})
@@ -402,6 +519,31 @@ def register(app, *, account_user, auth_headers, supabase_url, logger):
                                                 "finished_at": _now()})
             raise HTTPException(status_code=402, detail=f"You need {price} credits for this. Top up to keep going.")
         started = time.time()
+        fal_job = None
+        if req.kind == "scene":
+            dur = {"kling": str(req.duration), "veo": "8s"}[req.model]
+            body = {"prompt": prompt, "image_url": req.image_urls[0], "duration": dur}
+            if req.model == "veo":
+                body.update(generate_audio=True, resolution="720p")
+            fal_job = (FAL_MODELS[req.model], body, {"prompt": prompt, "image_url": req.image_urls[0]})
+        elif req.kind == "music":
+            fal_job = (FAL_MODELS["music"], {"prompt": prompt, "music_length_ms": req.duration * 1000}, {"prompt": prompt})
+        elif req.kind == "image" and req.engine == "nano":
+            if req.image_urls:
+                fal_job = (FAL_MODELS["nano_edit"], {"prompt": prompt, "image_urls": req.image_urls, "aspect_ratio": "16:9"},
+                           {"prompt": prompt, "image_urls": req.image_urls})
+            else:
+                fal_job = (FAL_MODELS["nano"], {"prompt": prompt, "aspect_ratio": "16:9"}, {"prompt": prompt})
+        if fal_job:
+            try:
+                ext = await fal_submit(*fal_job)
+            except (AIError, httpx.HTTPError) as e:
+                await rpc("sf_credit", {"p_user": user["id"], "p_amount": price, "p_job": job_id, "p_reason": "refund"})
+                msg = str(e) if isinstance(e, AIError) else "The cinematic AI didn't answer."
+                await db_update("sf_jobs", job_id, {"status": "failed", "error": msg[:300], "credits": 0, "finished_at": _now()})
+                raise HTTPException(status_code=502, detail=f"{msg} Your credits were given back.")
+            await db_update("sf_jobs", job_id, {"external_id": ext})
+            return {"id": job_id, "kind": req.kind, "ai": ai_name, "status": "running", "result": None, "credits": balance}
         if req.kind == "video":
             try:
                 vid = await start_video(prompt, req.avatar_id, req.voice_id)
@@ -440,14 +582,16 @@ def register(app, *, account_user, auth_headers, supabase_url, logger):
         if not rows:
             raise HTTPException(status_code=404, detail="Not found.")
         job = rows[0]
-        if job["status"] == "running" and job["kind"] == "video" and job.get("external_id"):
-            st = await check_video(job["external_id"])
+        if job["status"] == "running" and job.get("external_id"):
+            ext_id = job["external_id"]
+            st = await (fal_check(ext_id) if ext_id.startswith("fal|") else check_video(ext_id))
             status = st.get("status")
             if status == "completed" and st.get("video_url"):
                 try:
                     async with httpx.AsyncClient(timeout=300, follow_redirects=True) as client:
                         mp4 = (await client.get(st["video_url"])).content
-                    url = await save_file(f"{user['id']}/{job_id}.mp4", mp4, "video/mp4")
+                    ext, mime = {"music": ("mp3", "audio/mpeg"), "image": ("png", "image/png")}.get(job["kind"], ("mp4", "video/mp4"))
+                    url = await save_file(f"{user['id']}/{job_id}.{ext}", mp4, mime)
                 except (AIError, httpx.HTTPError):
                     url = st["video_url"]   # HeyGen's own link (expires after a while)
                 await db_update("sf_jobs", job_id, {"status": "done", "result": url, "finished_at": _now(),
@@ -455,7 +599,7 @@ def register(app, *, account_user, auth_headers, supabase_url, logger):
                 job.update(status="done", result=url)
             elif status == "failed":
                 err = st.get("error") or {}
-                msg = (err.get("message") if isinstance(err, dict) else str(err)) or "HeyGen couldn't make this video."
+                msg = (err.get("message") if isinstance(err, dict) else str(err)) or "The AI couldn't finish this one."
                 await rpc("sf_credit", {"p_user": user["id"], "p_amount": job["credits"], "p_job": job_id, "p_reason": "refund"})
                 await db_update("sf_jobs", job_id, {"status": "failed", "error": msg[:300], "credits": 0, "finished_at": _now()})
                 job.update(status="failed", error=f"{msg} Your credits were given back.")
@@ -521,6 +665,34 @@ def register(app, *, account_user, auth_headers, supabase_url, logger):
         if out["voices"] and out["avatars"]:
             _OPTIONS_CACHE.update(at=time.time(), data=out)
         return out
+
+    @app.post("/api/sf/upload")
+    async def sf_upload(req: UploadRequest, authorization: str = Header(default="")):
+        """Saves a photo from the phone into the library (free), for use as a starting picture."""
+        import base64
+        import re as _re
+        user = await current_user(authorization)
+        m = _re.match(r"^data:(image/(?:png|jpeg|webp));base64,(.+)$", req.data, _re.S)
+        if not m:
+            raise HTTPException(status_code=400, detail="Upload a PNG, JPG or WebP picture.")
+        try:
+            raw = base64.b64decode(m.group(2), validate=True)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="That picture couldn't be read.")
+        if len(raw) > 8 * 1024 * 1024:
+            raise HTTPException(status_code=400, detail="Pictures can be up to 8 MB.")
+        ext = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp"}[m.group(1)]
+        job_id = str(uuid.uuid4())
+        try:
+            url = await save_file(f"{user['id']}/up-{job_id}.{ext}", raw, m.group(1))
+        except AIError as e:
+            raise HTTPException(status_code=502, detail=str(e))
+        await rpc("sf_ensure_account", {"p_user": user["id"], "p_free": FREE_CREDITS})
+        await db_insert("sf_jobs", {"id": job_id, "user_id": user["id"], "kind": "image", "ai": "upload",
+                                    "prompt": "Uploaded photo", "status": "done", "result": url, "credits": 0,
+                                    "finished_at": _now()})
+        return {"id": job_id, "kind": "image", "ai": "upload", "prompt": "Uploaded photo", "status": "done",
+                "result": url, "created_at": _now()}
 
     @app.get("/api/sf/library")
     async def sf_library(authorization: str = Header(default="")):
