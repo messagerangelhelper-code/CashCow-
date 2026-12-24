@@ -32,6 +32,8 @@ IMAGE_MODEL = (os.environ.get("SIFTFLOW_IMAGE_MODEL") or "gpt-image-2.5-flare").
 ELEVENLABS_API_KEY = (os.environ.get("SIFTFLOW_ELEVENLABS_API_KEY") or os.environ.get("ELEVENLABS_API_KEY") or "").strip()
 ELEVENLABS_MODEL = (os.environ.get("SIFTFLOW_ELEVENLABS_MODEL") or "eleven_multilingual_v2").strip()
 HEYGEN_API_KEY = (os.environ.get("SIFTFLOW_HEYGEN_API_KEY") or os.environ.get("HEYGEN_API_KEY") or "").strip()
+# SiftFlow's own Stripe key (e.g. a test key while testing); falls back to the CashCow key.
+SIFTFLOW_STRIPE_KEY = (os.environ.get("SIFTFLOW_STRIPE_KEY") or "").strip()
 APP_URL = (os.environ.get("SIFTFLOW_APP_URL") or "https://siftflow-e7oj.onrender.com").strip().rstrip("/")
 CLAUDE_MODEL = (os.environ.get("SIFTFLOW_CLAUDE_MODEL") or "claude-sonnet-5-5").strip()
 DEEPSEEK_MODEL = (os.environ.get("SIFTFLOW_DEEPSEEK_MODEL") or "deepseek-chat").strip()
@@ -338,11 +340,13 @@ def register(app, *, account_user, auth_headers, supabase_url, logger):
         import stripe
         user = await current_user(authorization)
         credits, price, label = PACKS[req.pack]
-        if not stripe.api_key:
+        key = SIFTFLOW_STRIPE_KEY or stripe.api_key
+        if not key:
             raise HTTPException(status_code=503, detail="Buying credits isn't switched on yet.")
         try:
             session = await asyncio.to_thread(
                 stripe.checkout.Session.create,
+                api_key=key,
                 mode="payment",
                 line_items=[{"quantity": 1, "price_data": {"currency": "usd", "unit_amount": price,
                                                            "product_data": {"name": label}}}],
@@ -363,7 +367,8 @@ def register(app, *, account_user, auth_headers, supabase_url, logger):
         import stripe
         user = await current_user(authorization)
         try:
-            s = await asyncio.to_thread(stripe.checkout.Session.retrieve, req.session_id)
+            s = await asyncio.to_thread(stripe.checkout.Session.retrieve, req.session_id,
+                                        api_key=SIFTFLOW_STRIPE_KEY or stripe.api_key)
         except stripe.error.StripeError:
             raise HTTPException(status_code=404, detail="We couldn't find that payment.")
         md = s.get("metadata") or {}
