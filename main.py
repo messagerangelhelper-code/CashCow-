@@ -1841,16 +1841,22 @@ def _say(text: str) -> str:
     return f'<Say voice="{VOICE}">{_xml_escape(text)}</Say>'
 
 
+MENU_OPTIONS = (
+    "To hear about our everyday apps, press 1 or say apps. "
+    "For business tools, like invoices, staff scheduling and an A I receptionist, press 2 or say business. "
+    "For nursing homes, nurse staffing and home care agencies, press 3 or say nursing. "
+    "To have us build an app for your business, press 4 or say build. "
+    "For help with one of our apps, press 5 or say help. "
+    "To leave a message, press 6 or say message."
+)
+MENU_HINTS = "apps, business, nursing, staffing, home care, build, help, message, person"
+PLIVO_HINTS = MENU_HINTS.replace(", ", ",")
+
+
 def _menu_prompt(first: bool) -> str:
     opening = "Thanks for calling CashCow, simple apps for everyday problems. " if first else ""
     talk = " To talk to a person, press 0." if FORWARD_TO else ""
-    return _say(
-        opening
-        + "To hear about our apps, press 1 or say apps. "
-        + "To have us build an app for your business, press 2 or say build. "
-        + "For help with one of our apps, press 3 or say help. "
-        + "To leave a message, press 4 or say message." + talk
-    )
+    return _say(opening + MENU_OPTIONS + talk)
 
 
 def _ask_message(topic: str) -> str:
@@ -1868,7 +1874,7 @@ async def voice_incoming(request: Request):
     retry = request.query_params.get("retry") == "1"
     gather = (
         '<Gather input="speech dtmf" numDigits="1" action="/api/voice/menu" method="POST" timeout="6" speechTimeout="auto" '
-        'hints="apps, build, help, message, person">' + _menu_prompt(first=not retry) + "</Gather>"
+        f'hints="{MENU_HINTS}">' + _menu_prompt(first=not retry) + "</Gather>"
     )
     after = _ask_message("message") if retry else '<Redirect method="POST">/api/voice/incoming?retry=1</Redirect>'
     return _twiml(gather + after)
@@ -1879,11 +1885,15 @@ def _menu_choice(digit: str, said: str) -> str:
     so "I need help with an app" goes to help, not the app list."""
     said = (said or "").lower()
     if digit:
-        return {"1": "apps", "2": "build", "3": "help", "4": "message", "0": "person"}.get(digit, "message")
+        return {"1": "apps", "2": "business", "3": "nursing", "4": "build", "5": "help", "6": "message", "0": "person"}.get(digit, "message")
     if any(w in said for w in ("person", "human", "someone", "representative", "operator")):
         return "person"
-    if any(w in said for w in ("build", "business", "custom", "rebrand")):
+    if any(w in said for w in ("nurs", "staffing", "home care", "caregiver", "facility")):
+        return "nursing"
+    if any(w in said for w in ("build", "custom", "rebrand")):
         return "build"
+    if any(w in said for w in ("business", "invoice", "receptionist", "schedul", "time clock")):
+        return "business"
     if any(w in said for w in ("help", "support", "problem", "trouble", "issue", "cancel", "refund")):
         return "help"
     if "message" in said:
@@ -1895,6 +1905,21 @@ def _menu_choice(digit: str, said: str) -> str:
 
 MENU_LINES = {
     "apps": [PHONE_APPS, "If you'd like us to call you back, leave a message now."],
+    "business": [
+        "CashCow Business runs your whole business from one app. Send quotes and invoices your customers pay online. "
+        "Schedule staff, and they clock in with a PIN. Get more reviews, keep daily checklists, scan receipts and write social posts. "
+        "AnswerPro, our A I receptionist, answers your calls and website chat day and night, in six languages, and books appointments. "
+        "And LeadReplyRadar flags the emails you need to answer fast. "
+        "Business plans start at 79 dollars a month. You'll find them at cash cow A I dot online.",
+        "If you'd like a quick demo, leave your name and number now.",
+    ],
+    "nursing": [
+        "For nursing homes and nurse staffing agencies, CashCow tracks every license, C P R card and T B test, and warns you before they expire. "
+        "Post open shifts, and nurses can only claim one when their credentials are current. Bill each facility with one invoice. "
+        "For home care agencies, schedule caregivers, they check in at the client's home from their phone, and the family gets an update. "
+        "And AnswerPro answers your calls day and night. Plans start at 79 dollars a month.",
+        "To set up a quick demo, leave your name, your facility or agency, and the best number to reach you.",
+    ],
     "build": ["Great. CashCow builds custom apps and can rebrand any of ours for your business."],
     "help": ["Sorry you're having trouble. Tell us which app and what's happening."],
 }
@@ -1912,7 +1937,7 @@ async def voice_menu(request: Request):
     return _twiml(_ask_message("message"))
 
 
-VOICE_TOPICS = {"apps": "Apps question (phone)", "build": "Build an app (phone)", "help": "Help with an app (phone)", "message": "Phone message"}
+VOICE_TOPICS = {"apps": "Apps question (phone)", "business": "Business tools (phone)", "nursing": "Nursing / staffing / home care (phone)", "build": "Build an app (phone)", "help": "Help with an app (phone)", "message": "Phone message"}
 
 
 @app.post("/api/voice/message")
@@ -1991,13 +2016,7 @@ def _plivo_ask_message(topic: str, attempt: int = 1) -> str:
 def _plivo_menu_prompt(first: bool) -> str:
     opening = "Thanks for calling CashCow, simple apps for everyday problems. " if first else ""
     talk = " To talk to a person, press 0." if FORWARD_TO else ""
-    return _pspeak(
-        opening
-        + "To hear about our apps, press 1 or say apps. "
-        + "To have us build an app for your business, press 2 or say build. "
-        + "For help with one of our apps, press 3 or say help. "
-        + "To leave a message, press 4 or say message." + talk
-    )
+    return _pspeak(opening + MENU_OPTIONS + talk)
 
 
 @app.get("/api/plivo/{key}/incoming")
@@ -2009,7 +2028,7 @@ async def plivo_incoming(key: str, request: Request):
     action = _xml_escape(_plivo_url("menu"))
     gather = (
         f'<GetInput action="{action}" method="POST" inputType="dtmf speech" numDigits="1" executionTimeout="8" '
-        f'redirect="true" hints="apps,build,help,message,person">' + _plivo_menu_prompt(first=not retry) + "</GetInput>"
+        f'redirect="true" hints="{PLIVO_HINTS}">' + _plivo_menu_prompt(first=not retry) + "</GetInput>"
     )
     after = _plivo_ask_message("message") if retry else f'<Redirect method="POST">{_xml_escape(_plivo_url("incoming?retry=1"))}</Redirect>'
     return _plivo_xml(gather + after)
