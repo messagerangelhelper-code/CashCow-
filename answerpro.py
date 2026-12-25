@@ -256,9 +256,120 @@ async def current_user(authorization: str) -> dict:
     return user
 
 
+# ---------------------------------------------------------------- booking
+
+DAY_KEYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+
+
+def _tz(biz: dict):
+    from zoneinfo import ZoneInfo
+    try:
+        return ZoneInfo(biz.get("timezone") or "America/Chicago")
+    except Exception:
+        return ZoneInfo("America/Chicago")
+
+
+async def booked_between(bid: str, start: datetime, end: datetime) -> list:
+    return await _db("GET", f"ap_appointments?business_id=eq.{bid}&status=eq.booked"
+                            f"&starts_at=lt.{quote(end.isoformat(), safe='')}&ends_at=gt.{quote(start.isoformat(), safe='')}"
+                            f"&select=id,starts_at,ends_at,customer_name,customer_phone,customer_email,service,notes,source&order=starts_at")
+
+
+def _parse_ts(v: str) -> datetime:
+    return datetime.fromisoformat(str(v).replace("Z", "+00:00"))
+
+
+async def open_slots(biz: dict, days: int = 0, limit: int = 200, only_day: str = "") -> list:
+    """Open appointment start times (timezone-aware) from the owner's hours, minus what's booked."""
+    tz = _tz(biz)
+    minutes = int(biz.get("appt_minutes") or 60)
+    days = days or int(biz.get("book_days_ahead") or 14)
+    now = datetime.now(tz)
+    earliest = now + timedelta(hours=1)
+    first = now.date()
+    if only_day:
+        try:
+            first = datetime.strptime(only_day, "%Y-%m-%d").date()
+        except ValueError:
+            return []
+        if first < now.date() or first > now.date() + timedelta(days=days):
+            return []
+        days = 1
+    span_start = datetime.combine(first, datetime.min.time(), tz)
+    taken = [(_parse_ts(r["starts_at"]), _parse_ts(r["ends_at"]))
+             for r in await booked_between(biz["id"], span_start, span_start + timedelta(days=days + 1))]
+    hours = biz.get("availability") or {}
+    out = []
+    for i in range(days if only_day else days + 1):
+        day = first + timedelta(days=i)
+        window = hours.get(DAY_KEYS[day.weekday()])
+        if not (isinstance(window, list) and len(window) == 2):
+            continue
+        try:
+            h1, m1 = (int(x) for x in window[0].split(":"))
+            h2, m2 = (int(x) for x in window[1].split(":"))
+        except (ValueError, AttributeError):
+            continue
+        t = datetime(day.year, day.month, day.day, h1, m1, tzinfo=tz)
+        close = datetime(day.year, day.month, day.day, h2, m2, tzinfo=tz)
+        while t + timedelta(minutes=minutes) <= close:
+            end = t + timedelta(minutes=minutes)
+            if t >= earliest and not any(a < end and t < b for a, b in taken):
+                out.append(t)
+                if len(out) >= limit:
+                    return out
+            t = end
+    return out
+
+
+def say_time(t: datetime) -> str:
+    return t.strftime("%A, %B %-d at %-I:%M %p").replace(":00 ", " ")
+
+
+async def book_slot(biz: dict, start: datetime, name: str, phone: str, email: str, service: str, notes: str,
+                    source: str, conversation_id: str = None) -> dict:
+    """Books one appointment if the time is still open. Raises HTTPException when it isn't."""
+    tz = _tz(biz)
+    start = start.astimezone(tz)
+    minutes = int(biz.get("appt_minutes") or 60)
+    if source != "owner":
+        free = await open_slots(biz, only_day=start.strftime("%Y-%m-%d"))
+        if not any(abs((f - start).total_seconds()) < 60 for f in free):
+            raise HTTPException(status_code=409, detail="That time was just taken. Please pick another.")
+    else:
+        clash = await booked_between(biz["id"], start, start + timedelta(minutes=minutes))
+        if clash:
+            raise HTTPException(status_code=409, detail="Something is already booked at that time.")
+    row = {"business_id": biz["id"], "starts_at": start.isoformat(), "ends_at": (start + timedelta(minutes=minutes)).isoformat(),
+           "customer_name": name[:80], "customer_phone": phone[:30], "customer_email": email[:120], "service": service[:200],
+           "notes": notes[:1000], "source": source}
+    if conversation_id:
+        row["conversation_id"] = conversation_id
+    rows = await _db("POST", "ap_appointments", row, prefer="return=representation")
+    appt = rows[0]
+    if source in ("page",):
+        asyncio.create_task(tell_owner_booking(biz, appt))
+    return appt
+
+
+async def tell_owner_booking(biz: dict, appt: dict) -> None:
+    try:
+        to = biz.get("owner_email")
+        if not to:
+            return
+        when = say_time(_parse_ts(appt["starts_at"]).astimezone(_tz(biz)))
+        lines = [f"New appointment for {biz.get('name') or 'your business'}", "", f"When: {when}",
+                 f"Name: {appt.get('customer_name') or '-'}", f"Phone: {appt.get('customer_phone') or '-'}",
+                 f"Email: {appt.get('customer_email') or '-'}", f"For: {appt.get('service') or '-'}",
+                 f"Booked by: {'booking page' if appt.get('source') == 'page' else appt.get('source')}", "", f"Your calendar: {APP_URL}"]
+        await _ctx["send_email"](to, f"New appointment: {appt.get('customer_name') or 'customer'} - {when}", "\n".join(lines))
+    except Exception as e:
+        _log().error("AnswerPro booking notice failed: %s", type(e).__name__)
+
+
 # ---------------------------------------------------------------- the receptionist
 
-def build_system(biz: dict, channel: str, lang: str = "en") -> str:
+def build_system(biz: dict, channel: str, lang: str = "en", slots: list = None) -> str:
     keys = [k for k in (biz.get("professions") or []) if k in PROFESSIONS] or ["other"]
     labels = ", ".join(PROFESSIONS[k][0] for k in keys)
     asks, urgent, rules = [], set(GENERAL_URGENT), []
@@ -269,6 +380,8 @@ def build_system(biz: dict, channel: str, lang: str = "en") -> str:
         if r:
             rules.append(r)
     name = biz.get("name") or "the business"
+    if biz.get("booking_on") and not (biz.get("booking_link") or "").strip() and biz.get("id"):
+        biz = {**biz, "booking_link": f"{APP_URL}/book.html?b={biz['id']}"}
     facts = "\n".join(f"- {label}: {biz.get(field)}" for field, label in (
         ("hours", "Hours"), ("services", "Services"), ("prices", "Prices"), ("area", "Service area / address"),
         ("booking_link", "Online booking link"), ("notes", "Other things to know")) if (biz.get(field) or "").strip())
@@ -282,6 +395,15 @@ def build_system(biz: dict, channel: str, lang: str = "en") -> str:
                    "no links, no emojis. Read phone numbers back digit by digit to confirm."
                    if channel == "phone" else
                    "This is a website CHAT. Keep replies short and friendly (one to three sentences). You may share the booking link.")
+    if biz.get("booking_on") and slots:
+        booking = ("BOOKING: you can book appointments yourself. Open times (" + str(biz.get("appt_minutes") or 60) + " minutes each):\n"
+                   + "\n".join(f"- {t.isoformat()} = {say_time(t)}" for t in slots)
+                   + "\nOffer two or three of these that fit what they ask. When they choose one AND you have their name and phone number, "
+                     "put that exact time (the part before =) in \"book\" and confirm the day and time in your reply. Never offer a time not on this list.")
+    elif biz.get("booking_on"):
+        booking = "BOOKING: there are no open times right now; take their details and say the team will call to schedule."
+    else:
+        booking = "BOOKING: you can't book; say the team will call to confirm a time (or share the booking link in chat)."
     return f"""You are the friendly receptionist for {name} ({labels}). You answer for the business; you are an AI assistant and say so if asked.
 
 Business facts (only use these; never make up prices, hours or services):
@@ -291,7 +413,7 @@ Your job:
 1. Greet, answer simple questions from the facts above, and help the customer.
 2. Collect: their name, a callback phone number (and email in chat if they prefer), and what they need. Ask these intake questions naturally, one at a time, only if they matter:
 {chr(10).join("   - " + q for q in asks)}
-3. If they want to book and there's a booking link, share it in chat; on the phone, say the team will call to confirm a time. Never promise a specific appointment time.
+3. If they want an appointment, follow the BOOKING rule below.
 4. When you have their details, read them back, tell them the team will get back to them soon, and end politely.
 
 Urgent: treat it as urgent if they mention any of: {", ".join(sorted(urgent))}, or anything that sounds like danger or an emergency. For life-threatening emergencies, tell them to call 911 first.
@@ -299,13 +421,14 @@ Urgent: treat it as urgent if they mention any of: {", ".join(sorted(urgent))}, 
 Rules:
 {chr(10).join("- " + r for r in rules) or "- Be helpful and honest."}
 - If you don't know something, say you'll have the team follow up. Never invent facts.
+- {booking}
 - Never ask for card numbers, bank details, Social Security numbers or passwords.
 - Stay on topic for this business.
 - {language} Write the "need" summary in English for the owner.
 {phone_style}
 
 Answer with ONLY a JSON object, no other text:
-{{"reply": "what you say to the customer", "name": "", "phone": "", "email": "", "need": "short summary of what they need", "urgent": false, "done": false}}
+{{"reply": "what you say to the customer", "name": "", "phone": "", "email": "", "need": "short summary of what they need", "urgent": false, "done": false, "book": ""}}
 Fill name/phone/email/need with what you know so far (keep earlier values). Set "done" true only when the conversation is finished (details collected and you said goodbye, or they said goodbye)."""
 
 
@@ -339,8 +462,23 @@ async def receptionist_turn(biz: dict, conv: dict, channel: str, said: str) -> d
     msgs = list(conv.get("messages") or [])
     if said:
         msgs.append({"who": "customer", "text": said[:1000], "at": int(time.time())})
-    out = await ask_claude(build_system(biz, channel, conv.get("language") or "en"), msgs)
+    slots = await open_slots(biz, limit=12) if biz.get("booking_on") else None
+    out = await ask_claude(build_system(biz, channel, conv.get("language") or "en", slots), msgs)
     reply = re.sub(r"\s+", " ", str(out.get("reply", ""))).strip()[:800]
+    booked = None
+    pick = str(out.get("book") or "").strip()
+    if pick and biz.get("booking_on"):
+        name_v = str(out.get("name") or conv.get("caller_name") or "").strip()
+        phone_v = str(out.get("phone") or conv.get("caller_phone") or "").strip()
+        try:
+            when = _parse_ts(pick)
+            if when.tzinfo is None:
+                when = when.replace(tzinfo=_tz(biz))
+            booked = await book_slot(biz, when, name_v, phone_v, str(out.get("email") or conv.get("caller_email") or ""),
+                                     str(out.get("need") or conv.get("need") or ""), "", channel, conv["id"])
+        except (ValueError, HTTPException) as e:
+            _log().info("AnswerPro booking not made: %s", getattr(e, "detail", type(e).__name__))
+            reply = ("Sorry, that time isn't open anymore. " if isinstance(e, HTTPException) else "") + "Which other time works for you?"
     msgs.append({"who": "receptionist", "text": reply, "at": int(time.time())})
     done = bool(out.get("done")) or len(msgs) >= MAX_TURNS
     values = {"messages": msgs}
@@ -350,6 +488,8 @@ async def receptionist_turn(biz: dict, conv: dict, channel: str, said: str) -> d
             values[col] = v
     if out.get("urgent"):
         values["urgent"] = True
+    if booked:
+        values["need"] = (values.get("need") or conv.get("need") or "") + f" [Booked: {say_time(_parse_ts(booked['starts_at']).astimezone(_tz(biz)))}]"
     if done:
         values["status"] = "new"
     await save_conversation(conv, values)
@@ -443,6 +583,11 @@ async def _sweep_loop():
 _rate: dict = {}
 
 
+def _hmac_eq(a: str, b: str) -> bool:
+    import hmac
+    return hmac.compare_digest(a.encode(), b.encode())
+
+
 def _limit(key: str, per_minute: int) -> None:
     now = time.time()
     hits = [t for t in _rate.get(key, []) if now - t < 60]
@@ -480,6 +625,36 @@ class BusinessRequest(BaseModel):
     call_on_urgent: bool = True
     transfer_urgent: bool = False
     color: str = Field(default="#2563eb", pattern=r"^#[0-9a-fA-F]{6}$")
+
+
+class BookingSettings(BaseModel):
+    booking_on: bool = False
+    appt_minutes: int = Field(default=60, ge=10, le=480)
+    availability: dict = Field(default_factory=dict)
+    timezone: str = Field(default="America/Chicago", max_length=60)
+    book_days_ahead: int = Field(default=14, ge=1, le=90)
+
+
+class BookRequest(BaseModel):
+    start: str = Field(..., max_length=40)
+    name: str = Field(..., min_length=1, max_length=80)
+    phone: str = Field(default="", max_length=30)
+    email: str = Field(default="", max_length=120)
+    service: str = Field(default="", max_length=200)
+    notes: str = Field(default="", max_length=1000)
+
+
+def _clean_hours(raw: dict) -> dict:
+    out = {}
+    for k in DAY_KEYS:
+        v = raw.get(k) if isinstance(raw, dict) else None
+        if isinstance(v, list) and len(v) == 2 and all(isinstance(x, str) and re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", x) for x in v) and v[0] < v[1]:
+            out[k] = v
+    return out
+
+
+def _ics_escape(t: str) -> str:
+    return (t or "").replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,").replace("\n", "\\n")
 
 
 class ChatRequest(BaseModel):
@@ -582,6 +757,110 @@ def register(app, *, account_user, auth_headers, supabase_url, logger, twilio_pa
             raise HTTPException(status_code=404, detail="Not found.")
         await _db("PATCH", f"ap_conversations?id=eq.{cid}&business_id=eq.{biz['id']}", {"status": "done"})
         return {"ok": True}
+
+    # ---- booking and calendar
+
+    @app.post("/api/ap/booking")
+    async def ap_save_booking(req: BookingSettings, authorization: str = Header(default="")):
+        user = await current_user(authorization)
+        biz = await business_by_owner(user["id"])
+        if not biz:
+            raise HTTPException(status_code=400, detail="Save your setup first.")
+        try:
+            from zoneinfo import ZoneInfo
+            ZoneInfo(req.timezone)
+        except Exception:
+            raise HTTPException(status_code=400, detail="Pick a time zone from the list.")
+        rows = await _db("PATCH", f"ap_businesses?id=eq.{biz['id']}", {
+            "booking_on": req.booking_on, "appt_minutes": req.appt_minutes, "availability": _clean_hours(req.availability),
+            "timezone": req.timezone, "book_days_ahead": req.book_days_ahead, "updated_at": datetime.now(timezone.utc).isoformat()},
+            prefer="return=representation")
+        return {"business": rows[0] if rows else None}
+
+    @app.get("/api/ap/appointments")
+    async def ap_appointments(authorization: str = Header(default="")):
+        user = await current_user(authorization)
+        biz = await business_by_owner(user["id"])
+        if not biz:
+            return {"appointments": []}
+        start = datetime.now(timezone.utc) - timedelta(days=1)
+        rows = await booked_between(biz["id"], start, start + timedelta(days=120))
+        return {"appointments": rows, "timezone": biz.get("timezone"),
+                "calendar_url": f"{PUBLIC_API_URL}/api/ap/calendar/{biz['id']}.ics?key={biz.get('calendar_token', '')}"}
+
+    @app.post("/api/ap/appointments")
+    async def ap_add_appointment(req: BookRequest, authorization: str = Header(default="")):
+        user = await current_user(authorization)
+        biz = await business_by_owner(user["id"])
+        if not biz:
+            raise HTTPException(status_code=400, detail="Save your setup first.")
+        try:
+            when = datetime.strptime(req.start, "%Y-%m-%dT%H:%M").replace(tzinfo=_tz(biz))
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Pick a day and time.")
+        appt = await book_slot(biz, when, req.name.strip(), _clean_phone(req.phone) or req.phone.strip(), req.email.strip(),
+                               req.service.strip(), req.notes.strip(), "owner")
+        return {"appointment": appt}
+
+    @app.post("/api/ap/appointments/{aid}/cancel")
+    async def ap_cancel_appointment(aid: str, authorization: str = Header(default="")):
+        user = await current_user(authorization)
+        biz = await business_by_owner(user["id"])
+        if not biz or not _uuid_ok(aid):
+            raise HTTPException(status_code=404, detail="Not found.")
+        await _db("PATCH", f"ap_appointments?id=eq.{aid}&business_id=eq.{biz['id']}", {"status": "cancelled"})
+        return {"ok": True}
+
+    @app.get("/api/ap/slots/{bid}")
+    async def ap_slots(bid: str, request: Request, day: str = ""):
+        _limit("slots:" + (request.client.host if request.client else "?"), 60)
+        biz = await business_by_id(bid)
+        if not biz or not biz.get("booking_on"):
+            raise HTTPException(status_code=404, detail="Online booking isn't turned on for this business.")
+        tz = _tz(biz)
+        if day:
+            times = await open_slots(biz, only_day=day)
+            return {"day": day, "times": [{"start": t.isoformat(), "label": t.strftime("%-I:%M %p")} for t in times]}
+        upcoming = await open_slots(biz)
+        days = sorted({t.strftime("%Y-%m-%d") for t in upcoming})
+        return {"name": biz.get("name") or "Book an appointment", "color": biz.get("color") or "#2563eb",
+                "minutes": biz.get("appt_minutes") or 60, "timezone": str(tz),
+                "days": [{"day": d, "label": datetime.strptime(d, "%Y-%m-%d").strftime("%a %b %-d")} for d in days]}
+
+    @app.post("/api/ap/book/{bid}")
+    async def ap_book(bid: str, req: BookRequest, request: Request):
+        _limit("book:" + (request.client.host if request.client else "?"), 6)
+        biz = await business_by_id(bid)
+        if not biz or not biz.get("booking_on"):
+            raise HTTPException(status_code=404, detail="Online booking isn't turned on for this business.")
+        if not (_clean_phone(req.phone) or "@" in req.email):
+            raise HTTPException(status_code=400, detail="Add a phone number or email so they can reach you.")
+        try:
+            when = _parse_ts(req.start)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Pick a time.")
+        appt = await book_slot(biz, when, req.name.strip(), _clean_phone(req.phone), req.email.strip(),
+                               req.service.strip(), req.notes.strip(), "page")
+        return {"ok": True, "when": say_time(_parse_ts(appt["starts_at"]).astimezone(_tz(biz)))}
+
+    @app.get("/api/ap/calendar/{bid}.ics")
+    async def ap_calendar(bid: str, key: str = ""):
+        """A calendar feed the owner adds to their phone (iPhone, Outlook, any calendar app)."""
+        biz = await business_by_id(bid)
+        if not biz or not key or not _hmac_eq(key, biz.get("calendar_token") or ""):
+            raise HTTPException(status_code=404, detail="Not found.")
+        start = datetime.now(timezone.utc) - timedelta(days=30)
+        rows = await booked_between(biz["id"], start, start + timedelta(days=150))
+        fmt = lambda v: _parse_ts(v).astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//AnswerPro//Appointments//EN",
+                 f"X-WR-CALNAME:{_ics_escape((biz.get('name') or 'AnswerPro') + ' appointments')}"]
+        for r in rows:
+            desc = f"Phone: {r.get('customer_phone') or '-'}\nEmail: {r.get('customer_email') or '-'}\n{r.get('notes') or ''}"
+            lines += ["BEGIN:VEVENT", f"UID:{r['id']}@answerpro", f"DTSTAMP:{fmt(r['starts_at'])}", f"DTSTART:{fmt(r['starts_at'])}",
+                      f"DTEND:{fmt(r['ends_at'])}", f"SUMMARY:{_ics_escape((r.get('customer_name') or 'Appointment') + (' - ' + r['service'] if r.get('service') else ''))}",
+                      f"DESCRIPTION:{_ics_escape(desc)}", "END:VEVENT"]
+        lines.append("END:VCALENDAR")
+        return Response(content="\r\n".join(lines) + "\r\n", media_type="text/calendar")
 
     # ---- website chat (public: anyone on the business's chat page or website bubble)
 

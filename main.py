@@ -722,8 +722,8 @@ PLANS = {
 PLAN_INCLUDES = {
     "allaccess": "Premium in every CashCow app with a CashCow sign-in: ScamShield Premium (unlimited checks and Email Guard), "
                  "My Health Check Scan, My Home Kitchen Remedies, My Letter Helper, My Recall Check, My Caregiver Circle, "
-                 "My Fix-It Helper, My Shopping Helper, AnswerPro (AI receptionist), and every new CashCow app. Sign in with the same CashCow account in any app. "
-                 "Not included: Encompass, Integrity Records, Fit-Rend-Base, LeadReplyRadar for Realtors and Face clock (each sold separately).",
+                 "My Fix-It Helper, My Shopping Helper, AnswerPro (AI receptionist), LeadReplyRadar (leads first in your inbox), and every new CashCow app. Sign in with the same CashCow account in any app. "
+                 "Not included: Encompass, Integrity Records, Fit-Rend-Base and Face clock (each sold separately).",
     "mybillpilot": "Unlimited bills and kids, plus every MyBillPilot Premium feature.",
     "healthscan": "Healthier swaps with side-by-side comparisons, your avoid list, and your full scan history.",
     "homeremedy": "My Remedies (save favorites), My Kitchen (see what you can make now), and a shopping list.",
@@ -769,6 +769,7 @@ APP_URLS = {
     "shopping": SHOPPING_URL,
     "scamshield": GUARD_URL,
     "faceclock": f"{SITE_URL}/faceclock",
+    "leadreplyradar": os.environ.get("LEADREPLYRADAR_URL", "https://leadreplyradar-realtor.onrender.com"),
 }
 
 # Other places a checkout can start from, so people land back where they began.
@@ -781,7 +782,7 @@ RETURN_URLS = {
 PREMIUM_KEYS = set(APP_URLS) | {"allaccess"}
 
 # Sold separately: All Access never unlocks these.
-ALLACCESS_EXCLUDED = {"faceclock", "encompass", "integrityrecords", "fitrendbase", "leadreplyradar_realtor"}
+ALLACCESS_EXCLUDED = {"faceclock", "encompass", "integrityrecords", "fitrendbase"}
 
 
 def unlocks_for(app: str) -> tuple:
