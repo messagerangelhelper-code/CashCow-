@@ -41,6 +41,8 @@ ALLOWED_ORIGINS = [
     "https://siftflow-e7oj.onrender.com",               # SiftFlow app (siftflow.py)
     "https://answerpro.onrender.com",                   # AnswerPro app (answerpro.py)
     "https://cashcow-business.onrender.com",            # CashCow Business app (business.py)
+    "https://messengerangelhelper.com",                 # All Things Biblical shop app (atb.py)
+    "https://www.messengerangelhelper.com",
 ]
 
 app.add_middleware(
@@ -2580,6 +2582,11 @@ cashcow_business_nursing.register(app, logger=logger)
 import business_homecare as cashcow_business_homecare
 
 cashcow_business_homecare.register(app, logger=logger)
+
+# All Things Biblical: the Printful shop app inside messengerangelhelper.com (not part of All Access).
+import atb as all_things_biblical
+
+all_things_biblical.register(app, send_email=_answerpro_email, logger=logger)
 
 
 # --- ScamShield "My Data Exposure": has this email shown up in a data breach? ---
