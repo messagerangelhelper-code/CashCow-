@@ -722,7 +722,7 @@ PLANS = {
 PLAN_INCLUDES = {
     "allaccess": "Premium in every CashCow app with a CashCow sign-in: ScamShield Premium (unlimited checks and Email Guard), "
                  "My Health Check Scan, My Home Kitchen Remedies, My Letter Helper, My Recall Check, My Caregiver Circle, "
-                 "My Fix-It Helper, My Shopping Helper, and every new CashCow app. Sign in with the same CashCow account in any app. "
+                 "My Fix-It Helper, My Shopping Helper, AnswerPro (AI receptionist), and every new CashCow app. Sign in with the same CashCow account in any app. "
                  "Not included: Encompass, Integrity Records, Fit-Rend-Base, LeadReplyRadar for Realtors and Face clock (each sold separately).",
     "mybillpilot": "Unlimited bills and kids, plus every MyBillPilot Premium feature.",
     "healthscan": "Healthier swaps with side-by-side comparisons, your avoid list, and your full scan history.",
@@ -2485,10 +2485,26 @@ async def _answerpro_email(to: str, subject: str, text: str) -> None:
     await cashcow_mail.ses_send_raw(msg.as_bytes(policy=_email_policy.SMTP), to)
 
 
+async def _cashcow_member(user_id: str, app_name: str):
+    """Returns the purchase that unlocks this app for the user (its own or All Access), or None."""
+    try:
+        async with httpx.AsyncClient(timeout=8) as client:
+            resp = await client.get(f"{AUTH_SUPABASE_URL}/rest/v1/cashcow_entitlements", headers=_auth_headers(),
+                                    params={"user_id": f"eq.{user_id}", "app": "in.(" + ",".join(unlocks_for(app_name)) + ")",
+                                            "select": "*", "order": "updated_at.desc"})
+        rows = resp.json() if resp.status_code == 200 else []
+    except (httpx.HTTPError, ValueError):
+        return None
+    for row in rows if isinstance(rows, list) else []:
+        if _still_active(row):
+            return row.get("app")
+    return None
+
+
 answerpro.register(app, account_user=lambda auth: account_user(auth), auth_headers=_auth_headers,
                    supabase_url=AUTH_SUPABASE_URL, logger=logger, twilio_params=_twilio_params,
                    twilio_auth=lambda: (_twilio_sid_seen.get("sid") or TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN),
-                   send_email=_answerpro_email)
+                   send_email=_answerpro_email, member=_cashcow_member)
 
 
 # --- ScamShield "My Data Exposure": has this email shown up in a data breach? ---

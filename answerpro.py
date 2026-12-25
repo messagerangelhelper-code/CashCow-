@@ -513,9 +513,9 @@ def greeting_for(biz: dict, lang: str) -> str:
     return g if g and lang == primary_lang(biz) else line(lang, "hello", biz.get("name"))
 
 
-def register(app, *, account_user, auth_headers, supabase_url, logger, twilio_params, twilio_auth, send_email):
+def register(app, *, account_user, auth_headers, supabase_url, logger, twilio_params, twilio_auth, send_email, member=None):
     _ctx.update(account_user=account_user, headers=auth_headers, url=supabase_url, logger=logger,
-                twilio_auth=twilio_auth, send_email=send_email)
+                twilio_auth=twilio_auth, send_email=send_email, member=member)
     logger.info("AnswerPro config: claude=%s model=%s twilio=%s", bool(ANTHROPIC_API_KEY), CLAUDE_MODEL, bool(twilio_auth()[1]))
 
     on_event = getattr(app, "on_event", None)
@@ -535,7 +535,8 @@ def register(app, *, account_user, auth_headers, supabase_url, logger, twilio_pa
     async def ap_get_business(authorization: str = Header(default="")):
         user = await current_user(authorization)
         biz = await business_by_owner(user["id"])
-        return {"email": user.get("email", ""), "business": biz,
+        via = await _ctx["member"](user["id"], "answerpro") if _ctx.get("member") else None
+        return {"email": user.get("email", ""), "business": biz, "access": "allaccess" if via == "allaccess" else ("paid" if via else "trial"),
                 "voice_url": f"{PUBLIC_API_URL}/api/ap/voice"}
 
     @app.post("/api/ap/business")
