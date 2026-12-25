@@ -420,7 +420,7 @@ async def notify_owner(biz: dict, conv: dict) -> None:
 async def sweep_quiet() -> None:
     """Finishes conversations that went quiet (the customer left the chat or hung up)."""
     cutoff = (datetime.now(timezone.utc) - timedelta(minutes=QUIET_MINUTES)).isoformat()
-    rows = await _db("GET", f"ap_conversations?notified=eq.false&updated_at=lt.{cutoff}&select=id,business_id,status&limit=50")
+    rows = await _db("GET", f"ap_conversations?notified=eq.false&updated_at=lt.{quote(cutoff, safe='')}&select=id,business_id,status&limit=50")
     for row in rows:
         biz = await business_by_id(row["business_id"])
         if biz:
