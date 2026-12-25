@@ -39,6 +39,7 @@ ALLOWED_ORIGINS = [
     "https://cashcow-ecommerce.onrender.com",           # CashCow eCommerce control dashboard (admins only)
     "https://integrity-records-app.onrender.com",       # Integrity Records app (ringtone checkout)
     "https://siftflow-e7oj.onrender.com",               # SiftFlow app (siftflow.py)
+    "https://answerpro.onrender.com",                   # AnswerPro app (answerpro.py)
 ]
 
 app.add_middleware(
@@ -2468,6 +2469,26 @@ import siftflow
 
 siftflow.register(app, account_user=lambda auth: account_user(auth), auth_headers=_auth_headers,
                   supabase_url=AUTH_SUPABASE_URL, logger=logger)
+
+
+# --- AnswerPro: AI receptionist for any business, by phone and website chat (answerpro.py; app in the AnswerPro repo) ---
+import answerpro
+from email import policy as _email_policy
+
+
+async def _answerpro_email(to: str, subject: str, text: str) -> None:
+    msg = EmailMessage()
+    msg["From"] = cashcow_mail.MAIL_FROM
+    msg["To"] = to
+    msg["Subject"] = subject
+    msg.set_content(text)
+    await cashcow_mail.ses_send_raw(msg.as_bytes(policy=_email_policy.SMTP), to)
+
+
+answerpro.register(app, account_user=lambda auth: account_user(auth), auth_headers=_auth_headers,
+                   supabase_url=AUTH_SUPABASE_URL, logger=logger, twilio_params=_twilio_params,
+                   twilio_auth=lambda: (_twilio_sid_seen.get("sid") or TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN),
+                   send_email=_answerpro_email)
 
 
 # --- ScamShield "My Data Exposure": has this email shown up in a data breach? ---
