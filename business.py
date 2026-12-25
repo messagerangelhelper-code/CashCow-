@@ -435,6 +435,9 @@ def register(app, *, account_user, auth_headers, supabase_url, logger, send_emai
             values["paid_at"] = datetime.now(timezone.utc).isoformat()
             values["paid_how"] = str(body.get("how") or "marked paid")[:40]
         await _db("PATCH", f"biz_documents?id=eq.{doc['id']}", values)
+        if status == "paid" and doc["kind"] == "invoice":
+            import business_tools
+            asyncio.create_task(business_tools.auto_review_after_paid(doc))
         return {"ok": True}
 
     @app.post("/api/biz/documents/{did}/invoice")
@@ -635,6 +638,8 @@ def register(app, *, account_user, auth_headers, supabase_url, logger, send_emai
                     now = datetime.now(timezone.utc).isoformat()
                     await _db("PATCH", f"biz_documents?id=eq.{doc['id']}", {"status": "paid", "paid_at": now, "paid_how": "card"})
                     doc.update(status="paid", paid_at=now)
+                    import business_tools
+                    asyncio.create_task(business_tools.auto_review_after_paid(doc))
                     if acct.get("email"):
                         asyncio.create_task(_ctx["send_email"](acct["email"], f"Paid: invoice {doc['number']} ({money(doc['total'])})",
                                                                f"{doc['customer_name']} paid invoice {doc['number']} for {money(doc['total'])} by card.\n\n{APP_URL}"))

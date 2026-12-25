@@ -2552,6 +2552,9 @@ import business as cashcow_business
 cashcow_business.register(app, account_user=lambda auth: account_user(auth), auth_headers=_auth_headers,
                           supabase_url=AUTH_SUPABASE_URL, logger=logger, send_email=_answerpro_email,
                           member=_cashcow_member)
+import business_tools as cashcow_business_tools
+
+cashcow_business_tools.register(app, logger=logger)
 
 
 # --- ScamShield "My Data Exposure": has this email shown up in a data breach? ---
