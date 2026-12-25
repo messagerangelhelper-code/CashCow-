@@ -507,7 +507,7 @@ def register(app, *, account_user, auth_headers, supabase_url, logger, send_emai
         except ValueError:
             raise HTTPException(status_code=400, detail="Bad start time.")
         b = a + timedelta(days=max(1, min(days, 31)))
-        rows = await _db("GET", f"biz_shifts?owner_id=eq.{user['id']}&starts_at=gte.{quote(a.isoformat(), safe='')}"
+        rows = await _db("GET", f"biz_shifts?owner_id=eq.{user['id']}&status=neq.cancelled&starts_at=gte.{quote(a.isoformat(), safe='')}"
                                 f"&starts_at=lt.{quote(b.isoformat(), safe='')}&select=*&order=starts_at")
         return {"shifts": rows}
 
@@ -611,7 +611,7 @@ def register(app, *, account_user, auth_headers, supabase_url, logger, send_emai
         hours = sum(_hours(p) for p in mine)
         if open_p:
             hours += (now - _ts(open_p[0]["in_at"])).total_seconds() / 3600
-        shifts = await _db("GET", f"biz_shifts?staff_id=eq.{person['id']}&ends_at=gte.{quote(now.isoformat(), safe='')}"
+        shifts = await _db("GET", f"biz_shifts?staff_id=eq.{person['id']}&status=eq.filled&ends_at=gte.{quote(now.isoformat(), safe='')}"
                                   "&select=starts_at,ends_at,note&order=starts_at&limit=10")
         return {"name": person["name"], "clocked_in_at": open_p[0]["in_at"] if open_p else None,
                 "hours_this_week": round(hours, 2), "shifts": shifts}
