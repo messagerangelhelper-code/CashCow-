@@ -26,6 +26,7 @@ from pydantic import BaseModel, Field
 APP_URL = (os.environ.get("BUSINESS_APP_URL") or "https://cashcow-business.onrender.com").strip().rstrip("/")
 FEE_PERCENT = float(os.environ.get("BUSINESS_FEE_PERCENT") or 0)
 TRIAL_DOCS = 3                       # quotes and invoices allowed before a Business plan
+TRIAL_STAFF = 2                      # staff on the time clock before a Business plan
 BUSINESS_PLANS = {"biz_starter", "biz_pro", "biz_plus"}
 
 _ctx = {}
@@ -203,6 +204,53 @@ async def reminder_loop():
             _log().error("Business reminder loop: %s", type(e).__name__)
 
 
+class StaffRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=80)
+    phone: str = Field(default="", max_length=30)
+    role: str = Field(default="", max_length=60)
+    pin: str = Field(default="", pattern=r"^(|\d{4,6})$")
+    hourly_rate: int = Field(default=0, ge=0, le=100_000)
+    active: bool = True
+
+
+class ShiftRequest(BaseModel):
+    staff_id: str = Field(..., min_length=36, max_length=36)
+    starts_at: str = Field(..., max_length=40)
+    ends_at: str = Field(..., max_length=40)
+    note: str = Field(default="", max_length=200)
+
+
+class PunchFix(BaseModel):
+    in_at: str = Field(..., max_length=40)
+    out_at: str = Field(default="", max_length=40)
+
+
+class ClockRequest(BaseModel):
+    staff_id: str = Field(..., min_length=36, max_length=36)
+    pin: str = Field(..., pattern=r"^\d{4,6}$")
+    action: str = Field(default="status", pattern="^(status|in|out)$")
+    lat: float | None = None
+    lng: float | None = None
+
+
+def pin_hash(owner_id: str, pin: str) -> str:
+    import hashlib
+    return hashlib.sha256(f"cashcow-clock:{owner_id}:{pin}".encode()).hexdigest()
+
+
+def _ts(v: str) -> datetime:
+    t = datetime.fromisoformat(str(v).replace("Z", "+00:00"))
+    if t.tzinfo is None:
+        raise ValueError("time needs a time zone")
+    return t
+
+
+def _hours(punch: dict) -> float:
+    if not punch.get("out_at"):
+        return 0.0
+    return max(0.0, (_ts(punch["out_at"]) - _ts(punch["in_at"])).total_seconds() / 3600)
+
+
 def public_view(doc: dict, acct: dict) -> dict:
     keep = ("kind", "number", "status", "customer_name", "customer_address", "items", "tax_rate", "subtotal", "tax", "total",
             "notes", "due_date", "created_at", "paid_at", "accepted_at")
@@ -240,9 +288,9 @@ def register(app, *, account_user, auth_headers, supabase_url, logger, send_emai
                 logger.error("Business Stripe account check failed: %s", type(e).__name__)
         plan = await plan_of(user)
         count = len(await _db("GET", f"biz_documents?owner_id=eq.{user['id']}&select=id&limit=100"))
-        return {"email": user.get("email", ""), "account": {k: v for k, v in acct.items() if k != "stripe_account"},
+        return {"email": user.get("email", ""), "account": {k: v for k, v in acct.items() if k not in ("stripe_account", "clock_token")},
                 "connected": bool(acct.get("stripe_account")), "plan": plan, "docs_used": count,
-                "trial_left": None if plan["business"] else max(0, TRIAL_DOCS - count)}
+                "trial_left": None if plan["business"] else max(0, TRIAL_DOCS - count), "trial_staff": TRIAL_STAFF}
 
     @app.post("/api/biz/profile")
     async def biz_profile(req: ProfileRequest, authorization: str = Header(default="")):
@@ -401,6 +449,169 @@ def register(app, *, account_user, auth_headers, supabase_url, logger, send_emai
                    due_date=(date.today() + timedelta(days=14)).isoformat(), public_token=secrets.token_urlsafe(18), from_quote=q["id"])
         rows = await _db("POST", "biz_documents", row, prefer="return=representation")
         return {"document": rows[0]}
+
+    # ---- staff scheduler and time clock
+
+    async def _own_staff(user: dict, sid: str) -> dict:
+        if not _uuid_ok(sid):
+            raise HTTPException(status_code=404, detail="Not found.")
+        rows = await _db("GET", f"biz_staff?id=eq.{sid}&owner_id=eq.{user['id']}&select=*")
+        if not rows:
+            raise HTTPException(status_code=404, detail="Not found.")
+        return rows[0]
+
+    @app.get("/api/biz/staff")
+    async def biz_staff(authorization: str = Header(default="")):
+        user = await current_user(authorization)
+        acct = await account_for(user)
+        rows = await _db("GET", f"biz_staff?owner_id=eq.{user['id']}&select=id,name,phone,role,hourly_rate,active&order=name.asc")
+        open_rows = await _db("GET", f"biz_punches?owner_id=eq.{user['id']}&out_at=is.null&select=staff_id,in_at")
+        on = {r["staff_id"]: r["in_at"] for r in open_rows}
+        for r in rows:
+            r["clocked_in_at"] = on.get(r["id"])
+        return {"staff": rows, "clock_url": f"{APP_URL}/clock.html?k={acct.get('clock_token', '')}"}
+
+    @app.post("/api/biz/staff")
+    async def biz_add_staff(req: StaffRequest, authorization: str = Header(default="")):
+        user = await current_user(authorization)
+        if not req.pin:
+            raise HTTPException(status_code=400, detail="Give them a 4 to 6 digit PIN for clocking in.")
+        plan = await plan_of(user)
+        if not plan["business"]:
+            count = len(await _db("GET", f"biz_staff?owner_id=eq.{user['id']}&active=eq.true&select=id"))
+            if count >= TRIAL_STAFF:
+                raise HTTPException(status_code=402, detail=f"The free trial includes {TRIAL_STAFF} staff. Upgrade to All Access Business for your whole team.")
+        rows = await _db("POST", "biz_staff", {"owner_id": user["id"], "name": req.name.strip(), "phone": req.phone.strip(), "role": req.role.strip(),
+                                               "pin_hash": pin_hash(user["id"], req.pin), "hourly_rate": req.hourly_rate},
+                         prefer="return=representation")
+        return {"id": rows[0]["id"]}
+
+    @app.post("/api/biz/staff/{sid}")
+    async def biz_update_staff(sid: str, req: StaffRequest, authorization: str = Header(default="")):
+        user = await current_user(authorization)
+        await _own_staff(user, sid)
+        values = {"name": req.name.strip(), "phone": req.phone.strip(), "role": req.role.strip(), "hourly_rate": req.hourly_rate, "active": req.active}
+        if req.pin:
+            values["pin_hash"] = pin_hash(user["id"], req.pin)
+        await _db("PATCH", f"biz_staff?id=eq.{sid}", values)
+        return {"ok": True}
+
+    @app.get("/api/biz/shifts")
+    async def biz_shifts(start: str, authorization: str = Header(default=""), days: int = 7):
+        user = await current_user(authorization)
+        try:
+            a = _ts(start)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Bad start time.")
+        b = a + timedelta(days=max(1, min(days, 31)))
+        rows = await _db("GET", f"biz_shifts?owner_id=eq.{user['id']}&starts_at=gte.{quote(a.isoformat(), safe='')}"
+                                f"&starts_at=lt.{quote(b.isoformat(), safe='')}&select=*&order=starts_at")
+        return {"shifts": rows}
+
+    @app.post("/api/biz/shifts")
+    async def biz_add_shift(req: ShiftRequest, authorization: str = Header(default="")):
+        user = await current_user(authorization)
+        await _own_staff(user, req.staff_id)
+        try:
+            a, b = _ts(req.starts_at), _ts(req.ends_at)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Pick a start and end time.")
+        if b <= a or b - a > timedelta(hours=24):
+            raise HTTPException(status_code=400, detail="The shift must end after it starts (24 hours at most).")
+        rows = await _db("POST", "biz_shifts", {"owner_id": user["id"], "staff_id": req.staff_id, "starts_at": a.isoformat(),
+                                                "ends_at": b.isoformat(), "note": req.note.strip()}, prefer="return=representation")
+        return {"shift": rows[0]}
+
+    @app.post("/api/biz/shifts/{shid}/delete")
+    async def biz_delete_shift(shid: str, authorization: str = Header(default="")):
+        user = await current_user(authorization)
+        if not _uuid_ok(shid):
+            raise HTTPException(status_code=404, detail="Not found.")
+        await _db("DELETE", f"biz_shifts?id=eq.{shid}&owner_id=eq.{user['id']}")
+        return {"ok": True}
+
+    @app.get("/api/biz/timesheet")
+    async def biz_timesheet(start: str, authorization: str = Header(default=""), days: int = 7):
+        user = await current_user(authorization)
+        try:
+            a = _ts(start)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Bad start time.")
+        b = a + timedelta(days=max(1, min(days, 31)))
+        punches = await _db("GET", f"biz_punches?owner_id=eq.{user['id']}&in_at=gte.{quote(a.isoformat(), safe='')}"
+                                   f"&in_at=lt.{quote(b.isoformat(), safe='')}&select=*&order=in_at")
+        staff = {r["id"]: r for r in await _db("GET", f"biz_staff?owner_id=eq.{user['id']}&select=id,name,hourly_rate")}
+        totals = {}
+        for p in punches:
+            t = totals.setdefault(p["staff_id"], {"staff_id": p["staff_id"], "name": staff.get(p["staff_id"], {}).get("name", "?"), "hours": 0.0, "pay": 0})
+            t["hours"] += _hours(p)
+        for t in totals.values():
+            t["hours"] = round(t["hours"], 2)
+            t["pay"] = int(round(t["hours"] * (staff.get(t["staff_id"], {}).get("hourly_rate") or 0)))
+        return {"punches": punches, "totals": sorted(totals.values(), key=lambda t: t["name"])}
+
+    @app.post("/api/biz/punches/{pid}")
+    async def biz_fix_punch(pid: str, req: PunchFix, authorization: str = Header(default="")):
+        user = await current_user(authorization)
+        if not _uuid_ok(pid):
+            raise HTTPException(status_code=404, detail="Not found.")
+        try:
+            a = _ts(req.in_at)
+            b = _ts(req.out_at) if req.out_at else None
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Pick the times.")
+        if b and b <= a:
+            raise HTTPException(status_code=400, detail="Clock-out must be after clock-in.")
+        await _db("PATCH", f"biz_punches?id=eq.{pid}&owner_id=eq.{user['id']}",
+                  {"in_at": a.isoformat(), "out_at": b.isoformat() if b else None, "edited": True})
+        return {"ok": True}
+
+    # The time clock page (any phone or a tablet at the shop), opened with the business's secret clock link.
+    async def _clock_account(token: str) -> dict:
+        if not re.fullmatch(r"[0-9a-f]{32}", token or ""):
+            raise HTTPException(status_code=404, detail="This clock link isn't valid.")
+        rows = await _db("GET", f"biz_accounts?clock_token=eq.{token}&select=owner_id,business_name")
+        if not rows:
+            raise HTTPException(status_code=404, detail="This clock link isn't valid.")
+        return rows[0]
+
+    @app.get("/api/biz/clock/{token}")
+    async def biz_clock_page(token: str, request: Request):
+        _limit(request)
+        acct = await _clock_account(token)
+        staff = await _db("GET", f"biz_staff?owner_id=eq.{acct['owner_id']}&active=eq.true&select=id,name&order=name.asc")
+        return {"business": acct.get("business_name") or "Time clock", "staff": [{"id": r["id"], "name": r["name"]} for r in staff]}
+
+    @app.post("/api/biz/clock/{token}")
+    async def biz_clock(token: str, req: ClockRequest, request: Request):
+        _limit(request, 12)
+        acct = await _clock_account(token)
+        owner = acct["owner_id"]
+        rows = await _db("GET", f"biz_staff?id=eq.{req.staff_id}&owner_id=eq.{owner}&active=eq.true&select=id,name,pin_hash")
+        if not rows or not secrets.compare_digest(rows[0]["pin_hash"], pin_hash(owner, req.pin)):
+            raise HTTPException(status_code=403, detail="That PIN isn't right.")
+        person = rows[0]
+        now = datetime.now(timezone.utc)
+        open_p = await _db("GET", f"biz_punches?staff_id=eq.{person['id']}&out_at=is.null&select=*&order=in_at.desc&limit=1")
+        loc = lambda: (req.lat, req.lng) if req.lat is not None and req.lng is not None and -90 <= req.lat <= 90 and -180 <= req.lng <= 180 else (None, None)
+        if req.action == "in" and not open_p:
+            lat, lng = loc()
+            await _db("POST", "biz_punches", {"owner_id": owner, "staff_id": person["id"], "in_at": now.isoformat(), "in_lat": lat, "in_lng": lng})
+            open_p = [{"in_at": now.isoformat()}]
+        elif req.action == "out" and open_p:
+            lat, lng = loc()
+            await _db("PATCH", f"biz_punches?id=eq.{open_p[0]['id']}", {"out_at": now.isoformat(), "out_lat": lat, "out_lng": lng})
+            open_p = []
+        week = now - timedelta(days=now.weekday())
+        week = week.replace(hour=0, minute=0, second=0, microsecond=0)
+        mine = await _db("GET", f"biz_punches?staff_id=eq.{person['id']}&in_at=gte.{quote(week.isoformat(), safe='')}&select=in_at,out_at")
+        hours = sum(_hours(p) for p in mine)
+        if open_p:
+            hours += (now - _ts(open_p[0]["in_at"])).total_seconds() / 3600
+        shifts = await _db("GET", f"biz_shifts?staff_id=eq.{person['id']}&ends_at=gte.{quote(now.isoformat(), safe='')}"
+                                  "&select=starts_at,ends_at,note&order=starts_at&limit=10")
+        return {"name": person["name"], "clocked_in_at": open_p[0]["in_at"] if open_p else None,
+                "hours_this_week": round(hours, 2), "shifts": shifts}
 
     # ---- the customer's side (public, by the document's secret link)
 

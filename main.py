@@ -2539,6 +2539,13 @@ answerpro.register(app, account_user=lambda auth: account_user(auth), auth_heade
                    send_email=_answerpro_email, member=_cashcow_member)
 
 
+# --- E-signatures for My Letter Helper agreements (esign.py) ---
+import esign as cashcow_esign
+
+cashcow_esign.register(app, account_user=lambda auth: account_user(auth), auth_headers=_auth_headers,
+                       supabase_url=AUTH_SUPABASE_URL, logger=logger, send_email=_answerpro_email, member=_cashcow_member)
+
+
 # --- CashCow Business: the business app for All Access Business (business.py; app in the CashCow-Business repo) ---
 import business as cashcow_business
 
