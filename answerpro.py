@@ -16,6 +16,8 @@ Render settings (cashcow-reviews-api > Environment):
   ANSWERPRO_ANTHROPIC_API_KEY  optional; falls back to SIFTFLOW_ANTHROPIC_API_KEY, then ANTHROPIC_API_KEY
   ANSWERPRO_CLAUDE_MODEL       optional; default claude-haiku-5-5 (fast enough for phone calls)
   ANSWERPRO_APP_URL            optional; the app's address, used in emails
+Languages: English, Spanish, French, Portuguese, Chinese, Korean. Chat follows the customer's language;
+calls offer a press-a-number menu (or saying the language) for the languages the owner ticked.
 Uses the CashCow Twilio account (TWILIO_AUTH_TOKEN, TWILIO_ACCOUNT_SID) and CashCow email.
 
 Twilio, per business number: "A call comes in" -> Webhook, HTTP POST,
@@ -102,6 +104,82 @@ PROFESSIONS = {
 GROUP_ORDER = ["Home services", "Property", "Auto", "Beauty", "Health", "Legal and money", "Food", "Community", "Other"]
 GENERAL_URGENT = ["emergency", "urgent", "asap", "right now", "immediately"]
 
+# Languages: key -> (name, phone menu digit, Twilio speech language, Polly voice, lines in that language).
+LANG_ORDER = ["en", "es", "fr", "pt", "zh", "ko"]
+LANGS = {
+    "en": ("English", "1", "en-US", "Polly.Joanna", {
+        "menu": "For English, press 1.",
+        "hello": "Thanks for calling {n}. This is the virtual receptionist. How can I help you today?",
+        "again": "Sorry, I didn't catch that. How can I help?",
+        "bye": "I didn't catch that. We'll call you back at this number soon. Goodbye.",
+        "trouble": "Sorry, I'm having trouble right now. We'll call you back at this number soon. Goodbye.",
+        "hold": "Please hold while I connect you.",
+        "noanswer": "Sorry, no one could answer. We have your message and will call you back right away. Goodbye.",
+        "chat": "Hi! Thanks for reaching out to {n}. How can I help you today?",
+        "hint": "You can write in English."}),
+    "es": ("Español", "2", "es-US", "Polly.Lupe", {
+        "menu": "Para español, oprima 2.",
+        "hello": "Gracias por llamar a {n}. Soy la recepcionista virtual. ¿En qué le puedo ayudar?",
+        "again": "Perdón, no le entendí. ¿En qué le puedo ayudar?",
+        "bye": "No le entendí. Le llamaremos pronto a este número. Adiós.",
+        "trouble": "Perdón, tengo un problema en este momento. Le llamaremos pronto a este número. Adiós.",
+        "hold": "Por favor espere mientras le comunico.",
+        "noanswer": "Perdón, nadie pudo contestar. Tenemos su mensaje y le llamaremos enseguida. Adiós.",
+        "chat": "¡Hola! Gracias por comunicarse con {n}. ¿En qué le puedo ayudar?",
+        "hint": "¿Prefiere español? Escríbanos en español."}),
+    "fr": ("Français", "3", "fr-CA", "Polly.Chantal", {
+        "menu": "Pour le français, appuyez sur 3.",
+        "hello": "Merci d'avoir appelé {n}. Je suis la réceptionniste virtuelle. Comment puis-je vous aider?",
+        "again": "Désolée, je n'ai pas compris. Comment puis-je vous aider?",
+        "bye": "Je n'ai pas compris. Nous vous rappellerons bientôt à ce numéro. Au revoir.",
+        "trouble": "Désolée, j'ai un problème en ce moment. Nous vous rappellerons bientôt. Au revoir.",
+        "hold": "Veuillez patienter, je vous mets en communication.",
+        "noanswer": "Désolée, personne n'a pu répondre. Nous avons votre message et vous rappellerons rapidement. Au revoir.",
+        "chat": "Bonjour! Merci de contacter {n}. Comment puis-je vous aider?",
+        "hint": "Vous pouvez écrire en français."}),
+    "pt": ("Português", "4", "pt-BR", "Polly.Camila", {
+        "menu": "Para português, pressione 4.",
+        "hello": "Obrigada por ligar para {n}. Sou a recepcionista virtual. Como posso ajudar?",
+        "again": "Desculpe, não entendi. Como posso ajudar?",
+        "bye": "Não entendi. Ligaremos de volta para este número em breve. Tchau.",
+        "trouble": "Desculpe, estou com um problema agora. Ligaremos de volta em breve. Tchau.",
+        "hold": "Por favor, aguarde enquanto transfiro sua ligação.",
+        "noanswer": "Desculpe, ninguém pôde atender. Temos sua mensagem e ligaremos logo. Tchau.",
+        "chat": "Olá! Obrigada por entrar em contato com {n}. Como posso ajudar?",
+        "hint": "Você pode escrever em português."}),
+    "zh": ("中文", "5", "cmn-Hans-CN", "Polly.Zhiyu", {
+        "menu": "中文服务，请按5。",
+        "hello": "感谢致电{n}。我是虚拟接待员。请问有什么可以帮您？",
+        "again": "抱歉，我没听清楚。请问有什么可以帮您？",
+        "bye": "抱歉没听清楚。我们会尽快回电到这个号码。再见。",
+        "trouble": "抱歉，系统暂时有问题。我们会尽快回电。再见。",
+        "hold": "请稍候，正在为您转接。",
+        "noanswer": "抱歉，暂时无人接听。我们已记下您的留言，会尽快回电。再见。",
+        "chat": "您好！感谢联系{n}。请问有什么可以帮您？",
+        "hint": "您可以用中文留言。"}),
+    "ko": ("한국어", "6", "ko-KR", "Polly.Seoyeon", {
+        "menu": "한국어는 6번을 누르세요.",
+        "hello": "{n}에 전화해 주셔서 감사합니다. 가상 접수원입니다. 무엇을 도와드릴까요?",
+        "again": "죄송합니다, 잘 못 들었습니다. 무엇을 도와드릴까요?",
+        "bye": "잘 못 들었습니다. 곧 이 번호로 다시 전화드리겠습니다. 안녕히 계세요.",
+        "trouble": "죄송합니다, 지금 문제가 있습니다. 곧 다시 전화드리겠습니다. 안녕히 계세요.",
+        "hold": "연결해 드리는 동안 잠시 기다려 주세요.",
+        "noanswer": "죄송합니다, 지금 받을 수 있는 사람이 없습니다. 메시지를 받았으니 곧 전화드리겠습니다. 안녕히 계세요.",
+        "chat": "안녕하세요! {n}에 연락해 주셔서 감사합니다. 무엇을 도와드릴까요?",
+        "hint": "한국어로 쓰셔도 됩니다."}),
+}
+SWITCH_WORDS = {"es": ["español", "espanol", "spanish"], "fr": ["français", "francais", "french"],
+                "pt": ["português", "portugues", "portuguese"], "zh": ["chinese", "mandarin", "中文"], "ko": ["korean", "한국어"]}
+
+
+def biz_langs(biz: dict) -> list:
+    langs = [l for l in LANG_ORDER if l in (biz.get("languages") or ["en"])]
+    return langs or ["en"]
+
+
+def line(lang: str, key: str, name: str = "") -> str:
+    return LANGS.get(lang, LANGS["en"])[4][key].replace("{n}", name or "us")
+
 _ctx = {}
 
 
@@ -180,7 +258,7 @@ async def current_user(authorization: str) -> dict:
 
 # ---------------------------------------------------------------- the receptionist
 
-def build_system(biz: dict, channel: str) -> str:
+def build_system(biz: dict, channel: str, lang: str = "en") -> str:
     keys = [k for k in (biz.get("professions") or []) if k in PROFESSIONS] or ["other"]
     labels = ", ".join(PROFESSIONS[k][0] for k in keys)
     asks, urgent, rules = [], set(GENERAL_URGENT), []
@@ -194,6 +272,12 @@ def build_system(biz: dict, channel: str) -> str:
     facts = "\n".join(f"- {label}: {biz.get(field)}" for field, label in (
         ("hours", "Hours"), ("services", "Services"), ("prices", "Prices"), ("area", "Service area / address"),
         ("booking_link", "Online booking link"), ("notes", "Other things to know")) if (biz.get(field) or "").strip())
+    if channel == "phone":
+        language = f"Speak ONLY {LANGS.get(lang, LANGS['en'])[0]} on this call (the caller chose it)."
+    else:
+        offered = ", ".join(LANGS[l][0] for l in biz_langs(biz))
+        language = (f"Always reply in the same language the customer writes in (this business offers: {offered}). "
+                    "If they switch language, switch with them.")
     phone_style = ("This is a PHONE CALL. Keep every reply to one or two short sentences, plain words, no lists, "
                    "no links, no emojis. Read phone numbers back digit by digit to confirm."
                    if channel == "phone" else
@@ -217,6 +301,7 @@ Rules:
 - If you don't know something, say you'll have the team follow up. Never invent facts.
 - Never ask for card numbers, bank details, Social Security numbers or passwords.
 - Stay on topic for this business.
+- {language} Write the "need" summary in English for the owner.
 {phone_style}
 
 Answer with ONLY a JSON object, no other text:
@@ -254,7 +339,7 @@ async def receptionist_turn(biz: dict, conv: dict, channel: str, said: str) -> d
     msgs = list(conv.get("messages") or [])
     if said:
         msgs.append({"who": "customer", "text": said[:1000], "at": int(time.time())})
-    out = await ask_claude(build_system(biz, channel), msgs)
+    out = await ask_claude(build_system(biz, channel, conv.get("language") or "en"), msgs)
     reply = re.sub(r"\s+", " ", str(out.get("reply", ""))).strip()[:800]
     msgs.append({"who": "receptionist", "text": reply, "at": int(time.time())})
     done = bool(out.get("done")) or len(msgs) >= MAX_TURNS
@@ -323,7 +408,8 @@ async def notify_owner(biz: dict, conv: dict) -> None:
             lines = [f"{'Phone call' if conv['channel'] == 'phone' else 'Website chat'} for {biz.get('name') or 'your business'}",
                      "", f"Name: {conv.get('caller_name') or '-'}", f"Phone: {conv.get('caller_phone') or '-'}",
                      f"Email: {conv.get('caller_email') or '-'}", f"Needs: {conv.get('need') or '-'}",
-                     f"Urgent: {'YES' if conv.get('urgent') else 'no'}", "", "Conversation:"]
+                     f"Urgent: {'YES' if conv.get('urgent') else 'no'}",
+                     f"Language: {LANGS.get(conv.get('language') or 'en', LANGS['en'])[0]}", "", "Conversation:"]
             lines += [f"{'Customer' if m['who'] == 'customer' else 'AnswerPro'}: {m['text']}" for m in msgs]
             lines += ["", f"See all your leads: {APP_URL}"]
             await _ctx["send_email"](to, f"{head}{who} - AnswerPro {('call' if conv['channel'] == 'phone' else 'chat')}", "\n".join(lines))
@@ -380,6 +466,7 @@ def _clean_phone(v: str) -> str:
 class BusinessRequest(BaseModel):
     name: str = Field(default="", max_length=120)
     professions: list[str] = Field(default_factory=list, max_length=10)
+    languages: list[str] = Field(default_factory=lambda: ["en"], max_length=6)
     hours: str = Field(default="", max_length=600)
     services: str = Field(default="", max_length=2000)
     prices: str = Field(default="", max_length=2000)
@@ -404,18 +491,26 @@ def _xml(inner: str) -> Response:
     return Response(content=f'<?xml version="1.0" encoding="UTF-8"?><Response>{inner}</Response>', media_type="application/xml")
 
 
-def _say(text: str) -> str:
-    return f'<Say voice="{VOICE}">{xml_escape(text)}</Say>'
+def _say(text: str, lang: str = "en") -> str:
+    return f'<Say voice="{LANGS.get(lang, LANGS["en"])[3]}">{xml_escape(text)}</Say>'
 
 
-def _gather(text: str, tries: int = 0) -> str:
-    return (f'<Gather input="speech" action="/api/ap/voice/turn?t={tries}" method="POST" speechTimeout="auto" timeout="6" language="en-US">'
-            f'{_say(text)}</Gather><Redirect method="POST">/api/ap/voice/turn?t={tries + 1}</Redirect>')
+def _gather(inner: str, tries: int = 0, lang: str = "en", menu: bool = False) -> str:
+    """inner is ready-made <Say> markup. With menu=True the caller can also press a digit to pick a language."""
+    kind = 'input="dtmf speech" numDigits="1"' if menu else 'input="speech"'
+    return (f'<Gather {kind} action="/api/ap/voice/turn?t={tries}" method="POST" speechTimeout="auto" timeout="6" '
+            f'language="{LANGS.get(lang, LANGS["en"])[2]}">{inner}</Gather>'
+            f'<Redirect method="POST">/api/ap/voice/turn?t={tries + 1}</Redirect>')
 
 
-def greeting_for(biz: dict) -> str:
+def primary_lang(biz: dict) -> str:
+    langs = biz_langs(biz)
+    return "en" if "en" in langs else langs[0]
+
+
+def greeting_for(biz: dict, lang: str) -> str:
     g = (biz.get("greeting") or "").strip()
-    return g or f"Thanks for calling {biz.get('name') or 'us'}. This is the virtual receptionist. How can I help you today?"
+    return g if g and lang == primary_lang(biz) else line(lang, "hello", biz.get("name"))
 
 
 def register(app, *, account_user, auth_headers, supabase_url, logger, twilio_params, twilio_auth, send_email):
@@ -451,6 +546,7 @@ def register(app, *, account_user, auth_headers, supabase_url, logger, twilio_pa
             link = "https://" + link
         values = {
             "name": req.name.strip(), "professions": [p for p in dict.fromkeys(req.professions) if p in PROFESSIONS],
+            "languages": [l for l in LANG_ORDER if l in req.languages] or ["en"],
             "hours": req.hours.strip(), "services": req.services.strip(), "prices": req.prices.strip(),
             "area": req.area.strip(), "booking_link": link, "notes": req.notes.strip(), "greeting": req.greeting.strip(),
             "owner_phone": _clean_phone(req.owner_phone), "owner_email": req.owner_email.strip() or user.get("email", ""),
@@ -493,7 +589,11 @@ def register(app, *, account_user, auth_headers, supabase_url, logger, twilio_pa
         biz = await business_by_id(bid)
         if not biz:
             raise HTTPException(status_code=404, detail="This receptionist isn't set up yet.")
-        first = (biz.get("greeting") or "").strip() or f"Hi! Thanks for reaching out to {biz.get('name') or 'us'}. How can I help you today?"
+        main = primary_lang(biz)
+        first = line(main, "chat", biz.get("name"))
+        hints = [line(l, "hint") for l in biz_langs(biz) if l != main]
+        if hints:
+            first += "\n" + "\n".join(hints)
         return {"name": biz.get("name") or "Receptionist", "greeting": first, "color": biz.get("color") or "#2563eb"}
 
     @app.post("/api/ap/chat/{bid}")
@@ -524,9 +624,12 @@ def register(app, *, account_user, auth_headers, supabase_url, logger, twilio_pa
         if not biz:
             return _xml(_say("Sorry, this number isn't set up yet. Goodbye.") + "<Hangup/>")
         conv = await get_conversation(biz["id"], "call-" + p.get("CallSid", "")[:64], "phone", _clean_phone(p.get("From", "")))
-        hello = greeting_for(biz)
-        await save_conversation(conv, {"messages": [{"who": "receptionist", "text": hello, "at": int(time.time())}]})
-        return _xml(_gather(hello))
+        lang = primary_lang(biz)
+        hello = greeting_for(biz, lang)
+        await save_conversation(conv, {"language": lang, "messages": [{"who": "receptionist", "text": hello, "at": int(time.time())}]})
+        others = [l for l in biz_langs(biz) if l != lang]
+        menu = "".join(_say(line(l, "menu"), l) for l in others)
+        return _xml(_gather(_say(hello, lang) + menu, 0, lang, menu=bool(others)))
 
     @app.post("/api/ap/voice/turn")
     async def ap_voice_turn(request: Request, t: int = 0):
@@ -536,21 +639,33 @@ def register(app, *, account_user, auth_headers, supabase_url, logger, twilio_pa
             return _xml("<Hangup/>")
         conv = await get_conversation(biz["id"], "call-" + p.get("CallSid", "")[:64], "phone", _clean_phone(p.get("From", "")))
         said = re.sub(r"\s+", " ", p.get("SpeechResult", "")).strip()
+        lang = conv.get("language") or "en"
+        langs = biz_langs(biz)
+        # Switching language: a menu digit, or saying the language's name.
+        pick = next((l for l in langs if p.get("Digits") == LANGS[l][1]), None)
+        if not pick and said and len(said) < 40:
+            low = said.lower()
+            pick = next((l for l in langs if l != lang and any(w in low for w in SWITCH_WORDS.get(l, []))), None)
+        if pick:
+            hello = line(pick, "hello", biz.get("name"))
+            msgs = list(conv.get("messages") or []) + [{"who": "receptionist", "text": hello, "at": int(time.time())}]
+            await save_conversation(conv, {"language": pick, "messages": msgs})
+            return _xml(_gather(_say(hello, pick), 0, pick))
         if not said:
             if t >= 2:
                 asyncio.create_task(notify_owner(biz, conv))
-                return _xml(_say("I didn't catch that. We'll call you back at this number soon. Goodbye.") + "<Hangup/>")
-            return _xml(_gather("Sorry, I didn't catch that. How can I help?", t))
+                return _xml(_say(line(lang, "bye"), lang) + "<Hangup/>")
+            return _xml(_gather(_say(line(lang, "again"), lang), t, lang))
         try:
             out = await receptionist_turn(biz, conv, "phone", said)
         except HTTPException:
             asyncio.create_task(notify_owner(biz, conv))
-            return _xml(_say("Sorry, I'm having trouble right now. We'll call you back at this number soon. Goodbye.") + "<Hangup/>")
+            return _xml(_say(line(lang, "trouble"), lang) + "<Hangup/>")
         if out["urgent"] and biz.get("transfer_urgent") and biz.get("owner_phone"):
             asyncio.create_task(notify_owner(biz, conv))
-            return _xml(_say(out["reply"] + " Please hold while I connect you.")
+            return _xml(_say(out["reply"] + " " + line(lang, "hold"), lang)
                         + f'<Dial callerId="{xml_escape(biz["phone_number"])}" timeout="25">{xml_escape(biz["owner_phone"])}</Dial>'
-                        + _say("Sorry, no one could answer. We have your message and will call you back right away. Goodbye."))
+                        + _say(line(lang, "noanswer"), lang))
         if out["done"]:
-            return _xml(_say(out["reply"]) + "<Hangup/>")
-        return _xml(_gather(out["reply"]))
+            return _xml(_say(out["reply"], lang) + "<Hangup/>")
+        return _xml(_gather(_say(out["reply"], lang), 0, lang))
