@@ -256,6 +256,41 @@ async def current_user(authorization: str) -> dict:
     return user
 
 
+# ---------------------------------------------------------------- plan minutes
+# Monthly AnswerPro call minutes per plan (about $0.08 a minute to run: Twilio call + speech + AI).
+PLAN_MINUTES = {"biz_starter": 300, "biz_pro": 500, "biz_plus": 800}
+ALLACCESS_MINUTES = 40
+TRIAL_MINUTES = 10
+PLAN_NAMES = {"biz_starter": "Business Starter", "biz_pro": "Business Pro", "biz_plus": "Business Plus"}
+
+
+async def plan_for_owner(owner_id: str) -> dict:
+    """What the owner's CashCow plan gives AnswerPro: a label and monthly call minutes."""
+    got = await _ctx["member"](owner_id, "answerpro") if _ctx.get("member") else None
+    if not got:
+        return {"access": "trial", "label": "Free trial", "minutes": TRIAL_MINUTES}
+    plan = got.get("plan") or ""
+    if plan in PLAN_MINUTES:
+        return {"access": "business", "label": PLAN_NAMES[plan], "minutes": PLAN_MINUTES[plan]}
+    return {"access": "allaccess" if got.get("app") == "allaccess" else "paid", "label": "All Access", "minutes": ALLACCESS_MINUTES}
+
+
+async def minutes_used(bid: str) -> int:
+    start = datetime.now(timezone.utc).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    rows = await _db("GET", f"ap_conversations?business_id=eq.{bid}&channel=eq.phone&created_at=gte.{quote(start.isoformat(), safe='')}"
+                            "&select=seconds&limit=5000")
+    total = sum(int(r.get("seconds") or 0) for r in rows)
+    return -(-total // 60)
+
+
+async def track_call_time(conv: dict) -> None:
+    try:
+        secs = int((datetime.now(timezone.utc) - _parse_ts(conv["created_at"])).total_seconds())
+        await _db("PATCH", f"ap_conversations?id=eq.{conv['id']}", {"seconds": max(0, min(secs, 7200))})
+    except Exception as e:
+        _log().error("AnswerPro call time not saved: %s", type(e).__name__)
+
+
 # ---------------------------------------------------------------- booking
 
 DAY_KEYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
@@ -710,8 +745,10 @@ def register(app, *, account_user, auth_headers, supabase_url, logger, twilio_pa
     async def ap_get_business(authorization: str = Header(default="")):
         user = await current_user(authorization)
         biz = await business_by_owner(user["id"])
-        via = await _ctx["member"](user["id"], "answerpro") if _ctx.get("member") else None
-        return {"email": user.get("email", ""), "business": biz, "access": "allaccess" if via == "allaccess" else ("paid" if via else "trial"),
+        plan = await plan_for_owner(user["id"])
+        used = await minutes_used(biz["id"]) if biz else 0
+        return {"email": user.get("email", ""), "business": biz, "access": plan["access"], "plan_label": plan["label"],
+                "minutes": {"used": used, "included": plan["minutes"]},
                 "voice_url": f"{PUBLIC_API_URL}/api/ap/voice"}
 
     @app.post("/api/ap/business")
@@ -905,6 +942,14 @@ def register(app, *, account_user, auth_headers, supabase_url, logger, twilio_pa
             return _xml(_say("Sorry, this number isn't set up yet. Goodbye.") + "<Hangup/>")
         conv = await get_conversation(biz["id"], "call-" + p.get("CallSid", "")[:64], "phone", _clean_phone(p.get("From", "")))
         lang = primary_lang(biz)
+        plan = await plan_for_owner(biz["owner_id"])
+        if await minutes_used(biz["id"]) >= plan["minutes"]:
+            _log().info("AnswerPro %s is out of call minutes (%s)", biz["id"][:8], plan["label"])
+            if biz.get("owner_phone"):
+                return _xml(_say(line(lang, "hold"), lang)
+                            + f'<Dial callerId="{xml_escape(biz["phone_number"])}" timeout="25">{xml_escape(biz["owner_phone"])}</Dial>'
+                            + _say(line(lang, "noanswer"), lang))
+            return _xml(_say(line(lang, "trouble"), lang) + "<Hangup/>")
         hello = greeting_for(biz, lang)
         await save_conversation(conv, {"language": lang, "messages": [{"who": "receptionist", "text": hello, "at": int(time.time())}]})
         others = [l for l in biz_langs(biz) if l != lang]
@@ -918,6 +963,7 @@ def register(app, *, account_user, auth_headers, supabase_url, logger, twilio_pa
         if not biz:
             return _xml("<Hangup/>")
         conv = await get_conversation(biz["id"], "call-" + p.get("CallSid", "")[:64], "phone", _clean_phone(p.get("From", "")))
+        asyncio.create_task(track_call_time(conv))
         said = re.sub(r"\s+", " ", p.get("SpeechResult", "")).strip()
         lang = conv.get("language") or "en"
         langs = biz_langs(biz)

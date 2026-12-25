@@ -498,6 +498,34 @@ PLANS = {
         "interval": None,
         "grants": "allaccess",
     },
+    # --- CashCow All Access Business: All Access + the business app + more AnswerPro minutes and texts.
+    "biz_starter": {
+        "label": "Business Starter",
+        "name": "CashCow All Access Business — Starter",
+        "amount": 7900,      # $79.00
+        "mode": "subscription",
+        "interval": "month",
+        "grants": "business",
+        "includes": "Everything in All Access, plus the CashCow business app and 300 AnswerPro call minutes a month.",
+    },
+    "biz_pro": {
+        "label": "Business Pro",
+        "name": "CashCow All Access Business — Pro",
+        "amount": 9900,      # $99.00
+        "mode": "subscription",
+        "interval": "month",
+        "grants": "business",
+        "includes": "Everything in All Access, plus the CashCow business app, 500 AnswerPro call minutes and 500 texts a month.",
+    },
+    "biz_plus": {
+        "label": "Business Plus",
+        "name": "CashCow All Access Business — Plus",
+        "amount": 14900,     # $149.00
+        "mode": "subscription",
+        "interval": "month",
+        "grants": "business",
+        "includes": "Everything in All Access, plus the CashCow business app, 800 AnswerPro call minutes and 1,000 texts a month.",
+    },
     # --- MyBillPilot Premium (sold separately, returns to the MyBillPilot app) ---
     "mbp_monthly": {
         "label": "Monthly",
@@ -722,7 +750,7 @@ PLANS = {
 PLAN_INCLUDES = {
     "allaccess": "Premium in every CashCow app with a CashCow sign-in: ScamShield Premium (unlimited checks and Email Guard), "
                  "My Health Check Scan, My Home Kitchen Remedies, My Letter Helper, My Recall Check, My Caregiver Circle, "
-                 "My Fix-It Helper, My Shopping Helper, AnswerPro (AI receptionist), LeadReplyRadar (leads first in your inbox), and every new CashCow app. Sign in with the same CashCow account in any app. "
+                 "My Fix-It Helper, My Shopping Helper, AnswerPro (AI receptionist, 40 call minutes a month), LeadReplyRadar (leads first in your inbox), and every new CashCow app. Sign in with the same CashCow account in any app. "
                  "Not included: Encompass, Integrity Records, Fit-Rend-Base and Face clock (each sold separately).",
     "mybillpilot": "Unlimited bills and kids, plus every MyBillPilot Premium feature.",
     "healthscan": "Healthier swaps with side-by-side comparisons, your avoid list, and your full scan history.",
@@ -739,7 +767,7 @@ PLAN_INCLUDES = {
 
 
 def plan_description(plan: dict) -> str:
-    what = PLAN_INCLUDES.get(plan.get("grants") or plan.get("app") or "", "")
+    what = plan.get("includes") or PLAN_INCLUDES.get(plan.get("grants") or plan.get("app") or "", "")
     if plan["mode"] == "payment":
         term = "One-time payment, yours for life."
     else:
@@ -787,7 +815,7 @@ ALLACCESS_EXCLUDED = {"faceclock", "encompass", "integrityrecords", "fitrendbase
 
 def unlocks_for(app: str) -> tuple:
     """Purchases that unlock this app: its own, plus All Access unless the app is sold separately."""
-    return (app,) if app in ALLACCESS_EXCLUDED else (app, "allaccess")
+    return (app,) if app in ALLACCESS_EXCLUDED else (app, "allaccess", "business")
 
 
 class CheckoutRequest(BaseModel):
@@ -829,7 +857,7 @@ async def create_checkout_session(payload: CheckoutRequest, request: Request):
     # so Premium works on every device the person signs in on.
     user = await account_user(request.headers.get("authorization", ""))
     grants = plan.get("app") or plan.get("grants") or "cashcow"
-    if plan.get("grants") == "allaccess" and not user:
+    if plan.get("grants") in ("allaccess", "business") and not user:
         raise HTTPException(status_code=401, detail="Sign in to your CashCow account first, so All Access can unlock Premium in every app.")
     price_data = {
         "currency": "usd",
@@ -2498,7 +2526,7 @@ async def _cashcow_member(user_id: str, app_name: str):
         return None
     for row in rows if isinstance(rows, list) else []:
         if _still_active(row):
-            return row.get("app")
+            return {"app": row.get("app"), "plan": row.get("plan")}
     return None
 
 
