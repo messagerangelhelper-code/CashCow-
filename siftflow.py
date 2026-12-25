@@ -12,6 +12,7 @@ Render settings (cashcow-reviews-api > Environment):
   SIFTFLOW_ELEVENLABS_API_KEY   ElevenLabs voiceovers
   SIFTFLOW_HEYGEN_API_KEY   HeyGen avatar videos
   SIFTFLOW_FAL_KEY    fal.ai: Kling and Veo scenes, Nano Banana images, music
+  SIFTFLOW_QWEN_API_KEY   Qwen (Alibaba Model Studio, US Virginia key) as a Write/Research choice
   STRIPE_SECRET_KEY   credit packs (shared with CashCow)
 Optional: SIFTFLOW_CLAUDE_MODEL, SIFTFLOW_DEEPSEEK_MODEL, SIFTFLOW_FREE_CREDITS
 """
@@ -35,6 +36,12 @@ ELEVENLABS_MODEL = (os.environ.get("SIFTFLOW_ELEVENLABS_MODEL") or "eleven_multi
 HEYGEN_API_KEY = (os.environ.get("SIFTFLOW_HEYGEN_API_KEY") or os.environ.get("HEYGEN_API_KEY") or "").strip()
 # SiftFlow's own Stripe key (e.g. a test key while testing); falls back to the CashCow key.
 SIFTFLOW_STRIPE_KEY = (os.environ.get("SIFTFLOW_STRIPE_KEY") or "").strip()
+# Qwen (Alibaba Cloud Model Studio), an optional engine for Write and Research. Keys are tied to a region:
+# a key made in US (Virginia) uses the default address below; for Singapore set SIFTFLOW_QWEN_BASE_URL to
+# https://dashscope-intl.aliyuncs.com/compatible-mode/v1
+QWEN_API_KEY = (os.environ.get("SIFTFLOW_QWEN_API_KEY") or os.environ.get("DASHSCOPE_API_KEY") or "").strip()
+QWEN_BASE_URL = (os.environ.get("SIFTFLOW_QWEN_BASE_URL") or "https://dashscope-us.aliyuncs.com/compatible-mode/v1").strip().rstrip("/")
+QWEN_MODEL = (os.environ.get("SIFTFLOW_QWEN_MODEL") or "qwen4-max").strip()
 FAL_KEY = (os.environ.get("SIFTFLOW_FAL_KEY") or os.environ.get("FAL_KEY") or "").strip()
 # fal.ai model ids (change on Render without a code update when fal releases new versions).
 FAL_MODELS = {
@@ -183,6 +190,25 @@ async def ask_deepseek(prompt: str, user_id: str = "", job_id: str = "") -> tupl
     text = data["choices"][0]["message"]["content"]
     u = data.get("usage", {})
     cost = (u.get("prompt_tokens", 0) * 0.3 + u.get("completion_tokens", 0) * 1.2) / 1_000_000 * 100
+    return text, cost
+
+
+async def ask_qwen(prompt: str, user_id: str = "", job_id: str = "", system: str = "") -> tuple[str, float]:
+    if not QWEN_API_KEY:
+        raise AIError("Qwen isn't set up yet.")
+    async with httpx.AsyncClient(timeout=180) as client:
+        r = await client.post(f"{QWEN_BASE_URL}/chat/completions", json={
+            "model": QWEN_MODEL, "max_tokens": 4000,
+            "messages": [{"role": "system", "content": system or WRITE_SYSTEM}, {"role": "user", "content": prompt}],
+        }, headers={"Authorization": f"Bearer {QWEN_API_KEY}", "Content-Type": "application/json"})
+    if r.status_code != 200:
+        _log().error("Qwen refused (%s): %s", r.status_code, r.text[:300])
+        raise AIError("Qwen couldn't finish this one.")
+    data = r.json()
+    text = data["choices"][0]["message"]["content"]
+    u = data.get("usage", {})
+    # qwen4-max list price: $1.50 in / $4.50 out per million tokens.
+    cost = (u.get("prompt_tokens", 0) * 1.5 + u.get("completion_tokens", 0) * 4.5) / 1_000_000 * 100
     return text, cost
 
 
@@ -409,7 +435,7 @@ class JobRequest(BaseModel):
     kind: str = Field(..., pattern="^(write|research|image|voice|video|scene|music)$")
     prompt: str = Field(..., min_length=3, max_length=MAX_PROMPT)
     voice_id: str = Field(default="", pattern="^[A-Za-z0-9_-]{0,80}$")
-    engine: str = Field(default="", pattern="^(|chatgpt|nano)$")
+    engine: str = Field(default="", pattern="^(|chatgpt|nano|claude|deepseek|qwen)$")
     model: str = Field(default="", pattern="^(|kling|veo)$")
     duration: int = Field(default=0, ge=0, le=120)
     image_urls: list[str] = Field(default_factory=list, max_length=4)
@@ -418,9 +444,9 @@ class JobRequest(BaseModel):
 
 def register(app, *, account_user, auth_headers, supabase_url, logger):
     _ctx.update(account_user=account_user, headers=auth_headers, url=supabase_url, logger=logger)
-    logger.info("SiftFlow config: claude=%s deepseek=%s openai=%s elevenlabs=%s heygen=%s fal=%s",
+    logger.info("SiftFlow config: claude=%s deepseek=%s openai=%s elevenlabs=%s heygen=%s fal=%s qwen=%s",
                 bool(ANTHROPIC_API_KEY), bool(DEEPSEEK_API_KEY), bool(OPENAI_API_KEY),
-                bool(ELEVENLABS_API_KEY), bool(HEYGEN_API_KEY), bool(FAL_KEY))
+                bool(ELEVENLABS_API_KEY), bool(HEYGEN_API_KEY), bool(FAL_KEY), bool(QWEN_API_KEY))
 
     @app.get("/api/sf/me")
     async def sf_me(authorization: str = Header(default="")):
@@ -511,6 +537,8 @@ def register(app, *, account_user, auth_headers, supabase_url, logger):
             ai_name = "eleven-music"
         elif req.kind == "image" and req.engine == "nano":
             ai_name = "nano-banana"
+        elif req.kind in ("write", "research") and req.engine == "qwen":
+            ai_name = "qwen"
         await db_insert("sf_jobs", {"id": job_id, "user_id": user["id"], "kind": req.kind, "ai": ai_name,
                                     "prompt": prompt, "credits": price})
         balance = await rpc("sf_charge", {"p_user": user["id"], "p_amount": price, "p_job": job_id, "p_reason": req.kind})
@@ -557,6 +585,9 @@ def register(app, *, account_user, auth_headers, supabase_url, logger):
         try:
             if req.kind == "voice":
                 text, cost = await ask_voice(prompt, user["id"], job_id, req.voice_id)
+            elif ai_name == "qwen":
+                text, cost = await ask_qwen(prompt, user["id"], job_id,
+                                            RESEARCH_SYSTEM if req.kind == "research" else WRITE_SYSTEM)
             else:
                 text, cost = await run(prompt, user["id"], job_id)
         except (AIError, httpx.HTTPError, KeyError, ValueError, IndexError) as e:
