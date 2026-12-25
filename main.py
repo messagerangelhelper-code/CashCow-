@@ -40,6 +40,7 @@ ALLOWED_ORIGINS = [
     "https://integrity-records-app.onrender.com",       # Integrity Records app (ringtone checkout)
     "https://siftflow-e7oj.onrender.com",               # SiftFlow app (siftflow.py)
     "https://answerpro.onrender.com",                   # AnswerPro app (answerpro.py)
+    "https://cashcow-business.onrender.com",            # CashCow Business app (business.py)
 ]
 
 app.add_middleware(
@@ -2524,7 +2525,9 @@ async def _cashcow_member(user_id: str, app_name: str):
         rows = resp.json() if resp.status_code == 200 else []
     except (httpx.HTTPError, ValueError):
         return None
-    for row in rows if isinstance(rows, list) else []:
+    rows = rows if isinstance(rows, list) else []
+    rows.sort(key=lambda r: r.get("app") != "business")      # a Business plan wins over All Access
+    for row in rows:
         if _still_active(row):
             return {"app": row.get("app"), "plan": row.get("plan")}
     return None
@@ -2534,6 +2537,14 @@ answerpro.register(app, account_user=lambda auth: account_user(auth), auth_heade
                    supabase_url=AUTH_SUPABASE_URL, logger=logger, twilio_params=_twilio_params,
                    twilio_auth=lambda: (_twilio_sid_seen.get("sid") or TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN),
                    send_email=_answerpro_email, member=_cashcow_member)
+
+
+# --- CashCow Business: the business app for All Access Business (business.py; app in the CashCow-Business repo) ---
+import business as cashcow_business
+
+cashcow_business.register(app, account_user=lambda auth: account_user(auth), auth_headers=_auth_headers,
+                          supabase_url=AUTH_SUPABASE_URL, logger=logger, send_email=_answerpro_email,
+                          member=_cashcow_member)
 
 
 # --- ScamShield "My Data Exposure": has this email shown up in a data breach? ---
