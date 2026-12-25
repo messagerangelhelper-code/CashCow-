@@ -2558,6 +2558,9 @@ cashcow_business_tools.register(app, logger=logger)
 import business_nursing as cashcow_business_nursing
 
 cashcow_business_nursing.register(app, logger=logger)
+import business_homecare as cashcow_business_homecare
+
+cashcow_business_homecare.register(app, logger=logger)
 
 
 # --- ScamShield "My Data Exposure": has this email shown up in a data breach? ---

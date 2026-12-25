@@ -31,7 +31,8 @@ ALERT_DAYS = 30
 
 
 class IndustryRequest(BaseModel):
-    industry: str = Field(default="", pattern="^(|nurse_staffing)$")
+    industry: str = Field(default="", pattern="^(|nurse_staffing|home_care)$")
+    timezone: str = Field(default="", max_length=60)
 
 
 class CredentialRequest(BaseModel):
@@ -143,7 +144,15 @@ def register(app, *, logger):
     async def biz_industry(req: IndustryRequest, authorization: str = Header(default="")):
         user = await B.current_user(authorization)
         await B.account_for(user)
-        await B._db("PATCH", f"biz_accounts?owner_id=eq.{user['id']}", {"industry": req.industry})
+        values = {"industry": req.industry}
+        if req.timezone:
+            from zoneinfo import ZoneInfo
+            try:
+                ZoneInfo(req.timezone)
+                values["timezone"] = req.timezone
+            except Exception:
+                raise HTTPException(status_code=400, detail="Pick a time zone from the list.")
+        await B._db("PATCH", f"biz_accounts?owner_id=eq.{user['id']}", values)
         return {"ok": True}
 
     @app.get("/api/biz/staffing")
@@ -324,13 +333,20 @@ def register(app, *, logger):
         now = datetime.now(timezone.utc)
         role = person.get("role") or ""
         rows = await B._db("GET", f"biz_shifts?owner_id=eq.{owner}&status=eq.open&role=eq.{quote(role, safe='')}"
-                                  f"&starts_at=gte.{quote(now.isoformat(), safe='')}&select=id,facility_id,role,starts_at,ends_at,note&order=starts_at&limit=50")
+                                  f"&starts_at=gte.{quote(now.isoformat(), safe='')}&select=id,facility_id,client_id,role,starts_at,ends_at,note&order=starts_at&limit=50")
         facs = {f["id"]: f for f in await B._db("GET", f"biz_facilities?owner_id=eq.{owner}&select=id,name,address")}
+        clients = {c["id"]: c for c in await B._db("GET", f"biz_care_clients?owner_id=eq.{owner}&select=id,name,address")}
         creds = await B._db("GET", f"biz_credentials?staff_id=eq.{person['id']}&select=kind,expires_on")
         for r in rows:
             f = facs.get(r["facility_id"]) or {}
             r["facility"] = f.get("name", "")
             r["address"] = f.get("address", "")
+            if r.get("client_id"):
+                c = clients.get(r["client_id"]) or {}
+                first = (c.get("name") or "Client").split()[0]
+                city = (c.get("address") or "").split(",")[-2].strip() if (c.get("address") or "").count(",") >= 2 else ""
+                r["facility"] = f"Home visit · {first}"      # full address shows after claiming
+                r["address"] = city
             r["missing"] = credential_gaps(r["role"], creds, B._ts(r["starts_at"]).date())
         return {"role": role, "shifts": rows}
 
@@ -357,8 +373,15 @@ def register(app, *, logger):
             raise HTTPException(status_code=409, detail="Someone already took that shift.")
         acct = (await B._db("GET", f"biz_accounts?owner_id=eq.{owner}&select=email")) or [{}]
         if acct[0].get("email"):
-            fac = (await B._db("GET", f"biz_facilities?id=eq.{rows[0]['facility_id']}&select=name")) or [{}]
-            when = B._ts(rows[0]["starts_at"]).strftime("%b %d, %I:%M %p UTC")
+            fac = (await B._db("GET", f"biz_facilities?id=eq.{rows[0]['facility_id']}&select=name")) if rows[0].get("facility_id") else []
+            fac = fac or [{"name": "a home visit"}]
+            from zoneinfo import ZoneInfo
+            tzrow = (await B._db("GET", f"biz_accounts?owner_id=eq.{owner}&select=timezone")) or [{}]
+            try:
+                tz = ZoneInfo(tzrow[0].get("timezone") or "America/Chicago")
+            except Exception:
+                tz = ZoneInfo("America/Chicago")
+            when = B._ts(rows[0]["starts_at"]).astimezone(tz).strftime("%b %d, %-I:%M %p")
             asyncio.create_task(B._ctx["send_email"](acct[0]["email"], f"Shift claimed: {person['name']} at {fac[0].get('name', '')}",
                                                      f"{person['name']} ({rows[0]['role']}) claimed the {fac[0].get('name', '')} shift starting {when}.\n\n{B.APP_URL}"))
         return {"ok": True}
