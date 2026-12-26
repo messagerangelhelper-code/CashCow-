@@ -21,6 +21,7 @@ from pydantic import BaseModel, Field
 import business as B
 import business_nursing as N
 import business_tools as T
+import staffing_profiles as P
 
 MAX_ALERTS = 60          # nurses emailed per shift
 
@@ -37,7 +38,7 @@ class ApplyRequest(BaseModel):
     name: str = Field(..., min_length=2, max_length=80)
     email: str = Field(..., min_length=5, max_length=120)
     phone: str = Field(default="", max_length=30)
-    role: str = Field(..., pattern="^(RN|LPN|CNA)$")
+    role: str = Field(..., min_length=1, max_length=40)
     note: str = Field(default="", max_length=500)
     docs: list[ApplyDoc] = Field(default_factory=list, max_length=6)
 
@@ -48,7 +49,7 @@ class ApproveRequest(BaseModel):
 
 
 class PortalShiftRequest(BaseModel):
-    role: str = Field(..., pattern="^(RN|LPN|CNA)$")
+    role: str = Field(..., min_length=1, max_length=40)
     starts_at: str = Field(..., max_length=40)
     ends_at: str = Field(..., max_length=40)
     note: str = Field(default="", max_length=200)
@@ -85,14 +86,16 @@ async def _account(owner: str) -> dict:
 
 async def alert_nurses(owner: str, shifts: list) -> int:
     """Emails each qualified nurse a claim link for these open shifts. Returns how many nurses were emailed."""
-    shifts = [s for s in shifts if s.get("status") == "open" and s.get("role") in N.REQUIRED]
+    rules = await P.rules_for(owner)
+    shifts = [s for s in shifts if s.get("status") == "open" and s.get("role") in rules["roles"]]
     if not shifts:
         return 0
     acct = await _account(owner)
     tz = await _tz(owner)
     facs = {f["id"]: f for f in await B._db("GET", f"biz_facilities?owner_id=eq.{owner}&select=id,name,address")}
-    roles = sorted({s["role"] for s in shifts})
-    staff = await B._db("GET", f"biz_staff?owner_id=eq.{owner}&active=eq.true&email=neq.&role=in.({','.join(roles)})&select=id,name,email,role,alert_key")
+    roles = {s["role"] for s in shifts}
+    staff = [p for p in await B._db("GET", f"biz_staff?owner_id=eq.{owner}&active=eq.true&email=neq.&select=id,name,email,role,alert_key")
+             if p.get("role") in roles]
     if not staff:
         return 0
     ids = ",".join(s["id"] for s in staff)
@@ -100,7 +103,7 @@ async def alert_nurses(owner: str, shifts: list) -> int:
     sent = 0
     for person in staff[:MAX_ALERTS]:
         mine = [c for c in creds if c["staff_id"] == person["id"]]
-        fit = [s for s in shifts if s["role"] == person["role"] and not N.credential_gaps(s["role"], mine, B._ts(s["starts_at"]).date())]
+        fit = [s for s in shifts if s["role"] == person["role"] and not N.credential_gaps(s["role"], mine, B._ts(s["starts_at"]).date(), rules["roles"])]
         if not fit:
             continue
         key = person.get("alert_key")
@@ -111,12 +114,12 @@ async def alert_nurses(owner: str, shifts: list) -> int:
         for s in fit[:10]:
             f = facs.get(s.get("facility_id")) or {}
             link = f"{B.APP_URL}/clock.html?claim={s['id']}&s={person['id']}&key={key}"
-            lines.append(f"{s['role']} at {f.get('name', 'a facility')}\n{_when(s['starts_at'], tz)} to {B._ts(s['ends_at']).astimezone(tz).strftime('%-I:%M %p')}"
+            lines.append(f"{s['role']} at {f.get('name', 'a ' + rules['words']['place'])}\n{_when(s['starts_at'], tz)} to {B._ts(s['ends_at']).astimezone(tz).strftime('%-I:%M %p')}"
                          + (f"\n{s['note']}" if s.get("note") else "") + f"\nTake this shift: {link}")
         first = person["name"].split()[0]
         try:
             await B._ctx["send_email"](person["email"], f"Open {fit[0]['role']} shift{'s' if len(fit) > 1 else ''} from {acct.get('business_name') or 'your agency'}",
-                                       f"Hi {first},\n\nA shift you qualify for just opened. The first nurse to tap the link gets it.\n\n"
+                                       f"Hi {first},\n\nA shift you qualify for just opened. The first {rules['words']['worker']} to tap the link gets it.\n\n"
                                        + "\n\n".join(lines) + f"\n\n{acct.get('business_name') or ''}\n"
                                        "You're getting this because you work with this agency. Reply to ask them to stop shift alerts.")
             sent += 1
@@ -196,7 +199,7 @@ def register(app, *, logger):
         sid = staff[0]["id"]
         creds = [{"owner_id": user["id"], "staff_id": sid, "kind": d.get("kind"), "number": d.get("number") or "", "state": d.get("state") or "",
                   "expires_on": N._date_or_none(d.get("expires_on") or ""), "photo": d.get("photo") or None, "verified_on": None,
-                  "verified_how": ""} for d in (ap.get("docs") or []) if d.get("kind") in N.CREDENTIAL_KINDS]
+                  "verified_how": ""} for d in (ap.get("docs") or []) if d.get("kind") in (await P.rules_for(user["id"]))["kinds"]]
         if creds:
             await B._db("POST", "biz_credentials", creds)
         await B._db("PATCH", f"biz_applicants?id=eq.{aid}", {"status": "approved", "staff_id": sid})
@@ -242,13 +245,17 @@ def register(app, *, logger):
     async def biz_join_info(token: str, request: Request):
         B._limit(request, 30)
         acct = await _join_owner(token)
-        return {"agency": acct.get("business_name") or "Our agency", "roles": N.ROLES, "required": N.REQUIRED}
+        rules = await P.rules_for(acct["owner_id"])
+        return {"agency": acct.get("business_name") or "Our agency", "roles": list(rules["roles"]), "required": rules["roles"], "words": rules["words"]}
 
     @app.post("/api/biz/join/{token}")
     async def biz_join_apply(token: str, req: ApplyRequest, request: Request):
         B._limit(request, 5)
         acct = await _join_owner(token)
         owner = acct["owner_id"]
+        rules = await P.rules_for(owner)
+        if req.role not in rules["roles"]:
+            raise HTTPException(status_code=400, detail="Pick your job.")
         email = req.email.strip().lower()
         if not _email_ok(email):
             raise HTTPException(status_code=400, detail="Check your email address.")
@@ -257,7 +264,7 @@ def register(app, *, logger):
             raise HTTPException(status_code=409, detail="You already applied. The agency will email you once they review it.")
         docs = []
         for d in req.docs:
-            if d.kind not in N.CREDENTIAL_KINDS:
+            if d.kind not in rules["kinds"]:
                 continue
             row = {"kind": d.kind, "number": d.number.strip(), "state": d.state.strip().upper(), "expires_on": N._date_or_none(d.expires_on) or ""}
             if d.photo:
@@ -266,10 +273,10 @@ def register(app, *, logger):
         await B._db("POST", "biz_applicants", {"owner_id": owner, "name": req.name.strip(), "email": email, "phone": req.phone.strip(),
                                                "role": req.role, "docs": docs, "note": req.note.strip()})
         if acct.get("email"):
-            asyncio.create_task(B._ctx["send_email"](acct["email"], f"New nurse application: {req.name.strip()} ({req.role})",
+            asyncio.create_task(B._ctx["send_email"](acct["email"], f"New {rules['words']['worker']} application: {req.name.strip()} ({req.role})",
                 f"{req.name.strip()} applied as a {req.role}.\nEmail: {email}\nPhone: {req.phone.strip() or '-'}\n"
                 f"Documents: {', '.join(d['kind'] for d in docs) or 'none'}\n\n"
-                "Check their license with the Texas Board of Nursing (or their state's board), then approve them in the Staffing tab:\n"
+                "Check their documents (for nurses, look up the license with the state board of nursing), then approve them in the Staffing tab:\n"
                 f"{B.APP_URL}"))
         return {"ok": True}
 
@@ -300,14 +307,17 @@ def register(app, *, logger):
             parts = n.split()
             shifts.append({"id": r["id"], "role": r["role"], "starts_at": r["starts_at"], "ends_at": r["ends_at"], "note": r.get("note") or "",
                            "status": r["status"], "nurse": (parts[0] + (f" {parts[-1][0]}." if len(parts) > 1 else "")) if parts else ""})
+        rules = await P.rules_for(fac["owner_id"])
         return {"facility": fac["name"], "agency": acct.get("business_name") or "Your staffing agency", "agency_phone": acct.get("phone") or "",
-                "timezone": str(tz), "shifts": shifts}
+                "timezone": str(tz), "shifts": shifts, "roles": list(rules["roles"]), "words": rules["words"]}
 
     @app.post("/api/biz/portal/{token}/request")
     async def biz_portal_request(token: str, req: PortalShiftRequest, request: Request):
         B._limit(request, 10)
         fac = await _portal(token)
         owner = fac["owner_id"]
+        if req.role not in (await P.rules_for(owner))["roles"]:
+            raise HTTPException(status_code=400, detail="Pick a job title.")
         rows = await _open_shifts(owner, fac["id"], req.role, req.starts_at, req.ends_at, req.note, req.count, "facility")
         acct = await _account(owner)
         tz = await _tz(owner)
@@ -316,7 +326,7 @@ def register(app, *, logger):
             asyncio.create_task(B._ctx["send_email"](acct["email"], f"{fac['name']} requested {req.count} {req.role} shift{'s' if req.count > 1 else ''}",
                 f"{fac['name']} requested {req.count} {req.role} for {_when(rows[0]['starts_at'], tz)}."
                 + (f"\nNote: {req.note.strip()}" if req.note.strip() else "") +
-                f"\n\nWe emailed {nurses} qualified nurse{'s' if nurses != 1 else ''}. The shift is on your board as open until someone claims it.\n\n{B.APP_URL}"))
+                f"\n\nWe emailed {nurses} qualified {(await P.rules_for(owner))['words']['worker' if nurses == 1 else 'workers']}. The shift is on your board as open until someone claims it.\n\n{B.APP_URL}"))
         return {"ok": True, "requested": len(rows), "nurses_alerted": nurses}
 
     @app.post("/api/biz/portal/{token}/shifts/{shid}/cancel")
@@ -348,9 +358,9 @@ def register(app, *, logger):
         if not shift or shift[0]["status"] != "open":
             raise HTTPException(status_code=409, detail="Someone already took that shift. Watch your email for the next one.")
         if shift[0]["role"] != person.get("role"):
-            raise HTTPException(status_code=400, detail=f"This shift needs a {shift[0]['role']}.")
+            raise HTTPException(status_code=400, detail=f"This shift is for: {shift[0]['role']}.")
         creds = await B._db("GET", f"biz_credentials?staff_id=eq.{person['id']}&select=kind,expires_on")
-        gaps = N.credential_gaps(shift[0]["role"], creds, B._ts(shift[0]["starts_at"]).date())
+        gaps = N.credential_gaps(shift[0]["role"], creds, B._ts(shift[0]["starts_at"]).date(), (await P.rules_for(owner))["roles"])
         if gaps:
             raise HTTPException(status_code=400, detail="You can't take this shift yet. Missing or expired: " + ", ".join(gaps) + ". Send your agency the update.")
         rows = await B._db("PATCH", f"biz_shifts?id=eq.{req.shift_id}&status=eq.open",

@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 
 import business as B
 import business_tools as T
+import staffing_profiles as P
 
 ROLES = ["RN", "LPN", "CNA"]
 CREDENTIAL_KINDS = ["RN license", "LPN license", "CNA certificate", "CPR / BLS", "TB test", "Background check", "Drug screen",
@@ -59,7 +60,7 @@ class FacilityRequest(BaseModel):
 
 class OpenShiftRequest(BaseModel):
     facility_id: str = Field(..., min_length=36, max_length=36)
-    role: str = Field(..., pattern="^(RN|LPN|CNA)$")
+    role: str = Field(..., min_length=1, max_length=40)
     starts_at: str = Field(..., max_length=40)
     ends_at: str = Field(..., max_length=40)
     note: str = Field(default="", max_length=200)
@@ -75,6 +76,11 @@ class InvoiceRequest(BaseModel):
     end: str = Field(..., max_length=10)
 
 
+class StaffingTypeRequest(BaseModel):
+    profile: str = Field(..., max_length=20)
+    custom_roles: dict = Field(default_factory=dict)
+
+
 class ClaimRequest(BaseModel):
     staff_id: str = Field(..., min_length=36, max_length=36)
     pin: str = Field(..., pattern=r"^\d{4,6}$")
@@ -85,10 +91,10 @@ def _date_or_none(v: str):
     return v if re.fullmatch(r"\d{4}-\d{2}-\d{2}", v or "") else None
 
 
-def credential_gaps(role: str, creds: list, on: date) -> list:
-    """Which required credentials are missing or expired on that day."""
+def credential_gaps(role: str, creds: list, on: date, required: dict | None = None) -> list:
+    """Which required credentials are missing or expired on that day (required: the agency's role rules)."""
     gaps = []
-    for kind in REQUIRED.get(role, []):
+    for kind in (required if required is not None else REQUIRED).get(role, []):
         ok = [c for c in creds if c["kind"] == kind and (not c.get("expires_on") or date.fromisoformat(c["expires_on"]) >= on)]
         if not ok:
             gaps.append(kind)
@@ -166,18 +172,33 @@ def register(app, *, logger):
             c["photo_url"] = links.get(c.get("photo"))
             exp = date.fromisoformat(c["expires_on"]) if c.get("expires_on") else None
             c["state_of"] = "expired" if exp and exp < today else "soon" if exp and exp <= today + timedelta(days=ALERT_DAYS) else "ok"
+        rules = await P.rules_for(user["id"])
         staff = await B._db("GET", f"biz_staff?owner_id=eq.{user['id']}&active=eq.true&select=id,name,role")
         ready = {}
         for s in staff:
             mine = [c for c in creds if c["staff_id"] == s["id"]]
-            ready[s["id"]] = credential_gaps(s.get("role") or "", mine, today) if s.get("role") in REQUIRED else []
+            ready[s["id"]] = credential_gaps(s.get("role") or "", mine, today, rules["roles"]) if s.get("role") in rules["roles"] else []
         facilities = await B._db("GET", f"biz_facilities?owner_id=eq.{user['id']}&select=*&order=name")
-        return {"credentials": creds, "facilities": facilities, "gaps": ready, "roles": ROLES, "kinds": CREDENTIAL_KINDS, "required": REQUIRED}
+        return {"credentials": creds, "facilities": facilities, "gaps": ready, "roles": list(rules["roles"]), "kinds": rules["kinds"],
+                "required": rules["roles"], "profile": rules["profile"], "words": rules["words"], "custom": rules["custom"], "profiles": P.choices()}
+
+    @app.post("/api/biz/staffing-type")
+    async def biz_staffing_type(req: StaffingTypeRequest, authorization: str = Header(default="")):
+        """The agency's staffing type (nurses, security, labor...) and its own job titles and documents."""
+        user = await B.current_user(authorization)
+        await B.account_for(user)
+        if req.profile not in P.PROFILES:
+            raise HTTPException(status_code=400, detail="Pick a type of staffing.")
+        custom = P.clean_custom(req.custom_roles)
+        if req.profile == "custom" and not custom:
+            raise HTTPException(status_code=400, detail="Add at least one job title for Custom.")
+        await B._db("PATCH", f"biz_accounts?owner_id=eq.{user['id']}", {"staffing_profile": req.profile, "custom_roles": custom})
+        return P.build(req.profile, custom)
 
     @app.post("/api/biz/credentials")
     async def biz_add_credential(req: CredentialRequest, authorization: str = Header(default="")):
         user = await B.current_user(authorization)
-        if req.kind not in CREDENTIAL_KINDS:
+        if req.kind not in (await P.rules_for(user["id"]))["kinds"]:
             raise HTTPException(status_code=400, detail="Pick the type of credential.")
         staff = await B._db("GET", f"biz_staff?id=eq.{req.staff_id}&owner_id=eq.{user['id']}&select=id")
         if not staff:
@@ -198,9 +219,9 @@ def register(app, *, logger):
         await B._db("DELETE", f"biz_credentials?id=eq.{cid}&owner_id=eq.{user['id']}")
         return {"ok": True}
 
-    def _clean_rates(rates: dict) -> dict:
+    def _clean_rates(rates: dict, roles) -> dict:
         out = {}
-        for r in ROLES:
+        for r in roles:
             try:
                 v = int(rates.get(r) or 0)
             except (TypeError, ValueError):
@@ -214,7 +235,7 @@ def register(app, *, logger):
         user = await B.current_user(authorization)
         rows = await B._db("POST", "biz_facilities", {"owner_id": user["id"], "name": req.name.strip(), "address": req.address.strip(),
                                                       "contact_name": req.contact_name.strip(), "email": req.email.strip().lower(),
-                                                      "phone": req.phone.strip(), "rates": _clean_rates(req.rates), "notes": req.notes.strip()},
+                                                      "phone": req.phone.strip(), "rates": _clean_rates(req.rates, (await P.rules_for(user["id"]))["roles"]), "notes": req.notes.strip()},
                            prefer="return=representation")
         return {"facility": rows[0]}
 
@@ -225,7 +246,7 @@ def register(app, *, logger):
             raise HTTPException(status_code=404, detail="Not found.")
         await B._db("PATCH", f"biz_facilities?id=eq.{fid}&owner_id=eq.{user['id']}", {
             "name": req.name.strip(), "address": req.address.strip(), "contact_name": req.contact_name.strip(),
-            "email": req.email.strip().lower(), "phone": req.phone.strip(), "rates": _clean_rates(req.rates),
+            "email": req.email.strip().lower(), "phone": req.phone.strip(), "rates": _clean_rates(req.rates, (await P.rules_for(user["id"]))["roles"]),
             "notes": req.notes.strip(), "active": req.active})
         return {"ok": True}
 
@@ -235,6 +256,8 @@ def register(app, *, logger):
         fac = await B._db("GET", f"biz_facilities?id=eq.{req.facility_id}&owner_id=eq.{user['id']}&select=id")
         if not fac:
             raise HTTPException(status_code=404, detail="Pick a facility.")
+        if req.role not in (await P.rules_for(user["id"]))["roles"]:
+            raise HTTPException(status_code=400, detail="Pick a job title.")
         try:
             a, b = B._ts(req.starts_at), B._ts(req.ends_at)
         except ValueError:
@@ -276,7 +299,7 @@ def register(app, *, logger):
         if not staff:
             raise HTTPException(status_code=404, detail="Not found.")
         creds = await B._db("GET", f"biz_credentials?staff_id=eq.{req.staff_id}&select=kind,expires_on")
-        gaps = credential_gaps(shift[0]["role"], creds, B._ts(shift[0]["starts_at"]).date())
+        gaps = credential_gaps(shift[0]["role"], creds, B._ts(shift[0]["starts_at"]).date(), (await P.rules_for(user["id"]))["roles"])
         if gaps:
             raise HTTPException(status_code=400, detail="Missing or expired: " + ", ".join(gaps))
         await B._db("PATCH", f"biz_shifts?id=eq.{shid}", {"staff_id": req.staff_id, "status": "filled", "claimed_at": datetime.now(timezone.utc).isoformat()})
@@ -339,6 +362,7 @@ def register(app, *, logger):
         facs = {f["id"]: f for f in await B._db("GET", f"biz_facilities?owner_id=eq.{owner}&select=id,name,address")}
         clients = {c["id"]: c for c in await B._db("GET", f"biz_care_clients?owner_id=eq.{owner}&select=id,name,address")}
         creds = await B._db("GET", f"biz_credentials?staff_id=eq.{person['id']}&select=kind,expires_on")
+        rules = (await P.rules_for(owner))["roles"]
         for r in rows:
             f = facs.get(r["facility_id"]) or {}
             r["facility"] = f.get("name", "")
@@ -349,7 +373,7 @@ def register(app, *, logger):
                 city = (c.get("address") or "").split(",")[-2].strip() if (c.get("address") or "").count(",") >= 2 else ""
                 r["facility"] = f"Home visit · {first}"      # full address shows after claiming
                 r["address"] = city
-            r["missing"] = credential_gaps(r["role"], creds, B._ts(r["starts_at"]).date())
+            r["missing"] = credential_gaps(r["role"], creds, B._ts(r["starts_at"]).date(), rules)
         return {"role": role, "shifts": rows}
 
     @app.post("/api/biz/clock/{token}/claim")
@@ -362,9 +386,9 @@ def register(app, *, logger):
         if not shift or shift[0]["status"] != "open":
             raise HTTPException(status_code=409, detail="Someone already took that shift.")
         if shift[0]["role"] != (person.get("role") or ""):
-            raise HTTPException(status_code=400, detail=f"This shift needs a {shift[0]['role']}.")
+            raise HTTPException(status_code=400, detail=f"This shift is for: {shift[0]['role']}.")
         creds = await B._db("GET", f"biz_credentials?staff_id=eq.{person['id']}&select=kind,expires_on")
-        gaps = credential_gaps(shift[0]["role"], creds, B._ts(shift[0]["starts_at"]).date())
+        gaps = credential_gaps(shift[0]["role"], creds, B._ts(shift[0]["starts_at"]).date(), (await P.rules_for(owner))["roles"])
         if gaps:
             raise HTTPException(status_code=400, detail="You can't take this shift yet. Missing or expired: " + ", ".join(gaps) + ". Send your office the update.")
         # Claim only if still open (first one wins).
