@@ -40,7 +40,41 @@ TONES = [
      "price": 199, "preview": "https://messengerangelhelper.com/allthingsbiblical/previews/well-done.mp3"},
 ]
 TONE_BY_ID = {t["id"]: t for t in TONES}
-MIME = {"mp3": "audio/mpeg", "m4r": "audio/x-m4r"}
+MIME = {"mp3": "audio/mpeg", "m4r": "audio/x-m4r", "png": "image/png"}
+
+# New Year digital items: $2.99 each, and never more than $9.99, which buys the whole New Year Bundle
+# (every card, the talking book, and every New Year ringtone, i.e. tones whose id starts with "ny-").
+# Cards live encrypted in atb_files/ as <id>.png.enc. The book opens on the site with the order's session ID.
+DIGITAL_PRICE, BUNDLE_PRICE = 299, 999
+CARDS = [
+    ("ny-happy-new-year", "Happy New Year 2027", "Lamentations 3:23"),
+    ("ny-new-thing", "Behold, I Will Do a New Thing", "Isaiah 43:19"),
+    ("ny-all-things-new", "All Things Are Become New", "2 Corinthians 5:17"),
+    ("ny-crown-the-year", "Thou Crownest the Year", "Psalm 65:11"),
+    ("ny-new-every-morning", "New Every Morning", "Lamentations 3:22-23"),
+    ("ny-press-toward", "I Press Toward the Mark", "Philippians 3:13-14"),
+    ("ny-thoughts-of-peace", "Thoughts of Peace", "Jeremiah 29:11"),
+    ("ny-trust-in-the-lord", "Trust in the LORD", "Proverbs 3:5-6"),
+]
+DIGITAL = [{"id": c[0], "kind": "card", "name": c[1], "text": f"New Year card · {c[2]} · to download and send",
+            "price": DIGITAL_PRICE, "image": f"{SITE}newyear/{c[0][3:]}.jpg"} for c in CARDS]
+DIGITAL.append({"id": "ny-book", "kind": "book", "name": "New Year Memories Talking Book",
+                "text": "A talking book: a cartoon guide reads seven New Year scriptures aloud, then you fill pages "
+                        "with your own 2026 photos and memories and your prayers for 2027.",
+                "price": DIGITAL_PRICE, "image": f"{SITE}newyear/book-cover.jpg"})
+DIGITAL.append({"id": "ny-bundle", "kind": "bundle", "name": "New Year Bundle: Everything",
+                "text": "All 8 cards, the talking book and every New Year ringtone, for one price.",
+                "price": BUNDLE_PRICE, "image": f"{SITE}newyear/bundle.jpg"})
+DIGITAL_BY_ID = {d["id"]: d for d in DIGITAL}
+BOOK_URL = SITE + "book/?order="
+
+
+def _granted(meta: dict) -> set:
+    """Digital item IDs a paid session unlocks."""
+    d = (meta.get("digital") or "").split(",")
+    if "ny-bundle" in d:
+        return {x["id"] for x in DIGITAL if x["kind"] != "bundle"} | {t["id"] for t in TONES if t["id"].startswith("ny-")}
+    return {x for x in d if x in DIGITAL_BY_ID}
 
 
 def _read_tone(tone_id: str, fmt: str) -> bytes:
@@ -61,6 +95,14 @@ def _tones_on_sale() -> list:
     if not ATB_FILES_KEY:
         return []
     return [t for t in TONES if os.path.exists(os.path.join(FILES_DIR, f"{t['id']}.mp3.enc"))]
+
+
+def _digital_on_sale() -> list:
+    if not ATB_FILES_KEY:
+        return []
+    return [d for d in DIGITAL if d["kind"] != "card" or os.path.exists(os.path.join(FILES_DIR, f"{d['id']}.png.enc"))]
+
+
 API = "https://api.printful.com"
 PUBLIC_API = os.environ.get("PUBLIC_API_URL", "https://cashcow-reviews-api.onrender.com").rstrip("/")
 
@@ -70,7 +112,7 @@ _done: set = set()
 
 
 class Item(BaseModel):
-    kind: str = Field(..., pattern=r"^(clothing|tone)$")
+    kind: str = Field(..., pattern=r"^(clothing|tone|digital)$")
     id: str = Field(..., max_length=40)
     size: str = Field(default="", max_length=80)
     qty: int = Field(default=1, ge=1, le=20)
@@ -153,9 +195,16 @@ async def load_products(force: bool = False) -> dict:
                          "art": name, "sub": ""})
         if len(sizes) == 1:
             variants[(str(p["id"]), "")] = variants[(str(p["id"]), sizes[0])]
-    data = {"clothing": clothing, "tones": _tones_on_sale(), "_variants": variants}
+    data = {"clothing": clothing, "tones": _tones_on_sale(), "digital": _digital_on_sale(), "_variants": variants}
     _cache.update(at=time.time(), data=data)
     return data
+
+
+def _digital_links(session_id: str, meta: dict) -> tuple:
+    """(cards [{name, png}], book link or '') that a paid session unlocks."""
+    g = _granted(meta)
+    cards = [{"name": d["name"], "png": _dl(session_id, d["id"], "png")} for d in DIGITAL if d["kind"] == "card" and d["id"] in g]
+    return cards, (BOOK_URL + session_id if "ny-book" in g else "")
 
 
 def _dl(session_id: str, tone: str, fmt: str) -> str:
@@ -178,6 +227,8 @@ async def submit_order(session_id: str, send_email, logger) -> str:
             return pi["metadata"]["printful_order"]
         items = json.loads(meta.get("items") or "[]")
         tones = [t for t in (meta.get("tones") or "").split(",") if t in TONE_BY_ID]
+        tones += [t for t in sorted(_granted(meta)) if t in TONE_BY_ID and t not in tones]
+        cards, book = _digital_links(session_id, meta)
         details = s.get("collected_information") or {}
         ship = (details.get("shipping_details") or s.get("shipping_details") or {})
         addr = ship.get("address") or {}
@@ -196,11 +247,22 @@ async def submit_order(session_id: str, send_email, logger) -> str:
                                  "God bless you!\nMessager Angel Helper")
             except Exception as e:
                 logger.error("All Things Biblical: ringtone email not sent: %s", e)
+        if (cards or book) and recipient["email"]:
+            body = "Thank you for your purchase! Happy New Year!\n\n"
+            if book:
+                body += f"Your New Year Memories talking book (keep this link, it's yours):\n{book}\n\n"
+            if cards:
+                body += "Your New Year cards. Tap a link to save the picture, then send it by text, email or social media:\n\n"
+                body += "\n".join(f"{c['name']}\n  {c['png']}" for c in cards) + "\n\n"
+            try:
+                await send_email(recipient["email"], "Your New Year cards and book", body + "God bless you!\nMessager Angel Helper")
+            except Exception as e:
+                logger.error("All Things Biblical: New Year email not sent: %s", e)
         order = {"external_id": session_id[-32:], "shipping": "STANDARD", "recipient": recipient,
                  "items": [{"sync_variant_id": int(i["v"]), "quantity": int(i["q"])} for i in items]}
         try:
             if not items:
-                pf_id = "ringtones-only"
+                pf_id = "digital-only"
             else:
                 result = await _pf("POST", "/orders", params={"confirm": "true" if AUTO_CONFIRM else "false"}, json=order)
                 pf_id = str((result or {}).get("id") or "")
@@ -223,7 +285,8 @@ async def submit_order(session_id: str, send_email, logger) -> str:
             except stripe.error.StripeError as e:
                 logger.error("All Things Biblical: couldn't tag payment %s: %s", pi.get("id"), e)
         _done.add(session_id)
-        lines = "\n".join([f"- {i.get('n', 'Item')} x{i['q']}" for i in items] + [f"- Ringtone: {TONE_BY_ID[t]['name']}" for t in tones])
+        lines = "\n".join([f"- {i.get('n', 'Item')} x{i['q']}" for i in items] + [f"- Ringtone: {TONE_BY_ID[t]['name']}" for t in tones]
+                          + [f"- {DIGITAL_BY_ID[d]['name']}" for d in (meta.get("digital") or "").split(",") if d in DIGITAL_BY_ID])
         total = (s.get("amount_total") or 0) / 100
         try:
             await send_email(OWNER_EMAIL, f"All Things Biblical: new order (${total:.2f})",
@@ -252,8 +315,8 @@ async def sweep(send_email, logger):
 
 
 def register(app, *, send_email, logger):
-    logger.info("All Things Biblical config: printful=%s ringtones=%s auto_confirm=%s shipping=%s",
-                bool(PRINTFUL_TOKEN), len(_tones_on_sale()), AUTO_CONFIRM, SHIPPING_CENTS)
+    logger.info("All Things Biblical config: printful=%s ringtones=%s digital=%s auto_confirm=%s shipping=%s",
+                bool(PRINTFUL_TOKEN), len(_tones_on_sale()), len(_digital_on_sale()), AUTO_CONFIRM, SHIPPING_CENTS)
     if not PRINTFUL_TOKEN and not ATB_FILES_KEY:
         return
 
@@ -269,7 +332,8 @@ def register(app, *, send_email, logger):
         except Exception as e:
             logger.error("All Things Biblical products: %s", e)
             raise HTTPException(status_code=503, detail="The store is resting for a moment. Please try again soon.")
-        return {"clothing": data["clothing"], "tones": data["tones"]}
+        return {"clothing": data["clothing"], "tones": data["tones"], "digital": data["digital"],
+                "bundle_price": BUNDLE_PRICE}
 
     @app.post("/api/atb/checkout")
     async def atb_checkout(payload: CheckoutIn, request: Request):
@@ -278,7 +342,14 @@ def register(app, *, send_email, logger):
         data = await load_products()
         line_items, saved, subtotal, tones = [], [], 0, []
         on_sale = {t["id"] for t in data["tones"]}
+        digital = []
         for it in payload.items:
+            if it.kind == "digital":
+                if it.id not in {d["id"] for d in data["digital"]}:
+                    raise HTTPException(status_code=400, detail="That item isn't for sale right now.")
+                if it.id not in digital:
+                    digital.append(it.id)
+                continue
             if it.kind == "tone":
                 t = TONE_BY_ID.get(it.id)
                 if not t or it.id not in on_sale:
@@ -298,6 +369,15 @@ def register(app, *, send_email, logger):
             line_items.append({"quantity": it.qty, "price_data": {"currency": "usd", "unit_amount": v["price"],
                                "product_data": {"name": v["name"][:200]}}})
             saved.append({"v": v["variant"], "q": it.qty, "n": v["name"][:40]})
+        if digital:  # $2.99 each, capped at $9.99, which unlocks the whole bundle
+            if "ny-bundle" in digital or len(digital) * DIGITAL_PRICE >= BUNDLE_PRICE:
+                digital = ["ny-bundle"]
+                line_items.append({"quantity": 1, "price_data": {"currency": "usd", "unit_amount": BUNDLE_PRICE,
+                                   "product_data": {"name": "New Year Bundle: all 8 cards, the talking book and New Year ringtones"}}})
+            else:
+                for d in digital:
+                    line_items.append({"quantity": 1, "price_data": {"currency": "usd", "unit_amount": DIGITAL_PRICE,
+                                       "product_data": {"name": DIGITAL_BY_ID[d]["name"][:200]}}})
         meta_items = json.dumps(saved, separators=(",", ":"))
         if len(meta_items) > 500:
             raise HTTPException(status_code=400, detail="That's a big order! Please split it into two checkouts.")
@@ -311,7 +391,7 @@ def register(app, *, send_email, logger):
                                                                                          "maximum": {"unit": "business_day", "value": 10}}}}])
         session = await asyncio.to_thread(
             stripe.checkout.Session.create, mode="payment", line_items=line_items, **extra,
-            metadata={"app": "atb", "items": meta_items, "tones": ",".join(tones)},
+            metadata={"app": "atb", "items": meta_items, "tones": ",".join(tones), "digital": ",".join(digital)},
             success_url=SITE + "?paid={CHECKOUT_SESSION_ID}#cart", cancel_url=SITE + "#cart")
         return {"url": session.url}
 
@@ -320,33 +400,53 @@ def register(app, *, send_email, logger):
         if not re.fullmatch(r"cs_(test|live)_[A-Za-z0-9]{10,200}", payload.session_id):
             raise HTTPException(status_code=400, detail="That order link isn't valid.")
         pf = await submit_order(payload.session_id, send_email, logger)
-        downloads = []
+        downloads, cards, book = [], [], ""
         if pf:
             s = await asyncio.to_thread(stripe.checkout.Session.retrieve, payload.session_id)
-            for t in ((s.get("metadata") or {}).get("tones") or "").split(","):
-                if t in TONE_BY_ID:
-                    downloads.append({"name": TONE_BY_ID[t]["name"], "iphone": _dl(payload.session_id, t, "m4r"),
-                                      "android": _dl(payload.session_id, t, "mp3")})
-        return {"ok": bool(pf), "downloads": downloads}
+            meta = s.get("metadata") or {}
+            tones = [t for t in (meta.get("tones") or "").split(",") if t in TONE_BY_ID]
+            tones += [t for t in sorted(_granted(meta)) if t in TONE_BY_ID and t not in tones]
+            for t in tones:
+                downloads.append({"name": TONE_BY_ID[t]["name"], "iphone": _dl(payload.session_id, t, "m4r"),
+                                  "android": _dl(payload.session_id, t, "mp3")})
+            cards, book = _digital_links(payload.session_id, meta)
+        return {"ok": bool(pf), "downloads": downloads, "cards": cards, "book": book}
+
+    @app.get("/api/atb/book")
+    async def atb_book(order: str):
+        """Whether an order unlocks the New Year Memories talking book (the book page asks before it opens)."""
+        if not re.fullmatch(r"cs_(test|live)_[A-Za-z0-9]{10,200}", order):
+            raise HTTPException(status_code=404, detail="Book not found.")
+        try:
+            s = await asyncio.to_thread(stripe.checkout.Session.retrieve, order)
+        except stripe.error.StripeError:
+            raise HTTPException(status_code=404, detail="Book not found.")
+        meta = s.get("metadata") or {}
+        if meta.get("app") != "atb" or s.get("payment_status") != "paid" or "ny-book" not in _granted(meta):
+            raise HTTPException(status_code=403, detail="This book is for a paid order only.")
+        name = ((s.get("customer_details") or {}).get("name") or "").split(" ")[0][:30]
+        return {"ok": True, "name": name}
 
     @app.get("/api/atb/download")
     async def atb_download(session_id: str, tone: str, fmt: str):
         from fastapi.responses import Response
-        if (not re.fullmatch(r"cs_(test|live)_[A-Za-z0-9]{10,200}", session_id) or tone not in TONE_BY_ID
-                or fmt not in MIME or not ATB_FILES_KEY):
+        is_card = fmt == "png" and DIGITAL_BY_ID.get(tone, {}).get("kind") == "card"
+        if (not re.fullmatch(r"cs_(test|live)_[A-Za-z0-9]{10,200}", session_id) or (tone not in TONE_BY_ID and not is_card)
+                or fmt not in MIME or (fmt == "png") != is_card or not ATB_FILES_KEY):
             raise HTTPException(status_code=404, detail="Download not found.")
         try:
             s = await asyncio.to_thread(stripe.checkout.Session.retrieve, session_id)
         except stripe.error.StripeError:
             raise HTTPException(status_code=404, detail="Download not found.")
         meta = s.get("metadata") or {}
-        if meta.get("app") != "atb" or s.get("payment_status") != "paid" or tone not in (meta.get("tones") or "").split(","):
+        if meta.get("app") != "atb" or s.get("payment_status") != "paid" or (
+                tone not in (meta.get("tones") or "").split(",") and tone not in _granted(meta)):
             raise HTTPException(status_code=403, detail="This download is for a paid order only.")
         try:
             data = await asyncio.to_thread(_read_tone, tone, fmt)
         except Exception as e:
             logger.error("All Things Biblical download failed: %s", e)
             raise HTTPException(status_code=503, detail="The download isn't available right now. Please try again soon.")
-        name = TONE_BY_ID[tone]["name"].replace(",", "").replace(" ", "-")
+        name = (TONE_BY_ID.get(tone) or DIGITAL_BY_ID[tone])["name"].replace(",", "").replace(" ", "-")
         return Response(content=data, media_type=MIME[fmt],
                         headers={"Content-Disposition": f'attachment; filename="{name}.{fmt}"', "Cache-Control": "private, no-store"})
