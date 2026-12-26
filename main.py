@@ -2583,6 +2583,11 @@ import business_homecare as cashcow_business_homecare
 
 cashcow_business_homecare.register(app, logger=logger)
 
+# Staffing connector: facility portal, nurse sign-up, shift alerts (business_connector.py).
+import business_connector as cashcow_business_connector
+
+cashcow_business_connector.register(app, logger=logger)
+
 # All Things Biblical: the Printful shop app inside messengerangelhelper.com (not part of All Access).
 import atb as all_things_biblical
 

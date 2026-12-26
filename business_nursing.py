@@ -243,7 +243,9 @@ def register(app, *, logger):
             raise HTTPException(status_code=400, detail="The shift must end after it starts (24 hours at most).")
         rows = [{"owner_id": user["id"], "facility_id": req.facility_id, "role": req.role, "starts_at": a.isoformat(),
                  "ends_at": b.isoformat(), "note": req.note.strip(), "status": "open", "staff_id": None} for _ in range(req.count)]
-        await B._db("POST", "biz_shifts", rows)
+        saved = await B._db("POST", "biz_shifts", rows, prefer="return=representation")
+        import business_connector as C
+        asyncio.create_task(C.alert_nurses(user["id"], saved))     # email qualified nurses a claim link
         return {"posted": req.count}
 
     @app.get("/api/biz/open-shifts")
