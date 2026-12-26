@@ -2588,6 +2588,11 @@ import business_connector as cashcow_business_connector
 
 cashcow_business_connector.register(app, logger=logger)
 
+# Built-in video calls: Daily rooms with DAILY_API_KEY, otherwise free one-on-one calls (business_video.py).
+import business_video as cashcow_business_video
+
+cashcow_business_video.register(app, logger=logger)
+
 # All Things Biblical: the Printful shop app inside messengerangelhelper.com (not part of All Access).
 import atb as all_things_biblical
 
