@@ -62,6 +62,9 @@ DIGITAL.append({"id": "ny-book", "kind": "book", "name": "New Year Memories Talk
                 "text": "A talking book: a cartoon guide reads seven New Year scriptures aloud, then you fill pages "
                         "with your own 2026 photos and memories and your prayers for 2027.",
                 "price": DIGITAL_PRICE, "image": f"{SITE}newyear/book-cover.jpg"})
+DIGITAL.append({"id": "ny-book-photo", "kind": "bookphoto", "name": "Talking Photo Book",
+                "text": "The New Year Memories book, but YOU are on the cover: your own photo comes to life and talks.",
+                "price": 999, "image": f"{SITE}newyear/book-cover.jpg"})
 DIGITAL.append({"id": "ny-bundle", "kind": "bundle", "name": "New Year Clip Art Bundle: All 8 Cards",
                 "text": "All 8 New Year scripture cards to download and send, for one price.",
                 "price": BUNDLE_PRICE, "image": f"{SITE}newyear/bundle.jpg"})
@@ -73,6 +76,8 @@ def _granted(meta: dict) -> set:
     """Digital item IDs a paid session unlocks."""
     d = (meta.get("digital") or "").split(",")
     out = {x for x in d if x in DIGITAL_BY_ID}
+    if "ny-book-photo" in out:
+        out.add("ny-book")
     if "ny-bundle" in out:
         out |= {x["id"] for x in DIGITAL if x["kind"] == "card"}
     return out
@@ -101,7 +106,9 @@ def _tones_on_sale() -> list:
 def _digital_on_sale() -> list:
     if not ATB_FILES_KEY:
         return []
-    return [d for d in DIGITAL if d["kind"] != "card" or os.path.exists(os.path.join(FILES_DIR, f"{d['id']}.png.enc"))]
+    talking = os.environ.get("ATB_TALKING_PHOTO", "").strip() == "1"   # turn on once fal.ai is funded
+    return [d for d in DIGITAL if (d["kind"] != "card" or os.path.exists(os.path.join(FILES_DIR, f"{d['id']}.png.enc")))
+            and (d["kind"] != "bookphoto" or talking)]
 
 
 API = "https://api.printful.com"
@@ -381,7 +388,7 @@ def register(app, *, send_email, logger):
                 others = cards + others
             digital = (cards if cards == ["ny-bundle"] else []) + others
             for d in others:
-                line_items.append({"quantity": 1, "price_data": {"currency": "usd", "unit_amount": DIGITAL_PRICE,
+                line_items.append({"quantity": 1, "price_data": {"currency": "usd", "unit_amount": DIGITAL_BY_ID[d]["price"],
                                    "product_data": {"name": DIGITAL_BY_ID[d]["name"][:200]}}})
         meta_items = json.dumps(saved, separators=(",", ":"))
         if len(meta_items) > 500:
