@@ -42,8 +42,8 @@ TONES = [
 TONE_BY_ID = {t["id"]: t for t in TONES}
 MIME = {"mp3": "audio/mpeg", "m4r": "audio/x-m4r", "png": "image/png"}
 
-# New Year digital items: $2.99 each, and never more than $9.99, which buys the whole New Year Bundle
-# (every card, the talking book, and every New Year ringtone, i.e. tones whose id starts with "ny-").
+# New Year digital items: $2.99 each. The clip art bundle (all 8 cards) is $9.99, and a cart whose
+# cards would cost $9.99 or more gets the whole card bundle for $9.99. The talking book is sold on its own.
 # Cards live encrypted in atb_files/ as <id>.png.enc. The book opens on the site with the order's session ID.
 DIGITAL_PRICE, BUNDLE_PRICE = 299, 999
 CARDS = [
@@ -62,8 +62,8 @@ DIGITAL.append({"id": "ny-book", "kind": "book", "name": "New Year Memories Talk
                 "text": "A talking book: a cartoon guide reads seven New Year scriptures aloud, then you fill pages "
                         "with your own 2026 photos and memories and your prayers for 2027.",
                 "price": DIGITAL_PRICE, "image": f"{SITE}newyear/book-cover.jpg"})
-DIGITAL.append({"id": "ny-bundle", "kind": "bundle", "name": "New Year Bundle: Everything",
-                "text": "All 8 cards, the talking book and every New Year ringtone, for one price.",
+DIGITAL.append({"id": "ny-bundle", "kind": "bundle", "name": "New Year Clip Art Bundle: All 8 Cards",
+                "text": "All 8 New Year scripture cards to download and send, for one price.",
                 "price": BUNDLE_PRICE, "image": f"{SITE}newyear/bundle.jpg"})
 DIGITAL_BY_ID = {d["id"]: d for d in DIGITAL}
 BOOK_URL = SITE + "book/?order="
@@ -72,9 +72,10 @@ BOOK_URL = SITE + "book/?order="
 def _granted(meta: dict) -> set:
     """Digital item IDs a paid session unlocks."""
     d = (meta.get("digital") or "").split(",")
-    if "ny-bundle" in d:
-        return {x["id"] for x in DIGITAL if x["kind"] != "bundle"} | {t["id"] for t in TONES if t["id"].startswith("ny-")}
-    return {x for x in d if x in DIGITAL_BY_ID}
+    out = {x for x in d if x in DIGITAL_BY_ID}
+    if "ny-bundle" in out:
+        out |= {x["id"] for x in DIGITAL if x["kind"] == "card"}
+    return out
 
 
 def _read_tone(tone_id: str, fmt: str) -> bytes:
@@ -369,15 +370,19 @@ def register(app, *, send_email, logger):
             line_items.append({"quantity": it.qty, "price_data": {"currency": "usd", "unit_amount": v["price"],
                                "product_data": {"name": v["name"][:200]}}})
             saved.append({"v": v["variant"], "q": it.qty, "n": v["name"][:40]})
-        if digital:  # $2.99 each, capped at $9.99, which unlocks the whole bundle
-            if "ny-bundle" in digital or len(digital) * DIGITAL_PRICE >= BUNDLE_PRICE:
-                digital = ["ny-bundle"]
+        if digital:  # cards $2.99 each, capped at $9.99 for all 8; the book is its own $2.99 line
+            cards = [d for d in digital if DIGITAL_BY_ID[d]["kind"] in ("card", "bundle")]
+            others = [d for d in digital if d not in cards]
+            if cards and ("ny-bundle" in cards or len(cards) * DIGITAL_PRICE >= BUNDLE_PRICE):
+                cards = ["ny-bundle"]
                 line_items.append({"quantity": 1, "price_data": {"currency": "usd", "unit_amount": BUNDLE_PRICE,
-                                   "product_data": {"name": "New Year Bundle: all 8 cards, the talking book and New Year ringtones"}}})
+                                   "product_data": {"name": "New Year Clip Art Bundle: all 8 cards"}}})
             else:
-                for d in digital:
-                    line_items.append({"quantity": 1, "price_data": {"currency": "usd", "unit_amount": DIGITAL_PRICE,
-                                       "product_data": {"name": DIGITAL_BY_ID[d]["name"][:200]}}})
+                others = cards + others
+            digital = (cards if cards == ["ny-bundle"] else []) + others
+            for d in others:
+                line_items.append({"quantity": 1, "price_data": {"currency": "usd", "unit_amount": DIGITAL_PRICE,
+                                   "product_data": {"name": DIGITAL_BY_ID[d]["name"][:200]}}})
         meta_items = json.dumps(saved, separators=(",", ":"))
         if len(meta_items) > 500:
             raise HTTPException(status_code=400, detail="That's a big order! Please split it into two checkouts.")
