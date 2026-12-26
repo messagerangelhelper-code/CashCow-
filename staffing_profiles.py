@@ -6,6 +6,11 @@ add its own job titles and required documents ("custom roles"), which are added 
 Document names are what agencies in Texas usually ask for; the agency decides what it actually verifies.
 """
 
+import math
+import re
+
+import httpx
+
 import business as B
 
 PROFILES = {
@@ -127,3 +132,47 @@ async def rules_for(owner: str) -> dict:
 
 def choices() -> list:
     return [{"key": k, "label": v["label"]} for k, v in PROFILES.items()]
+
+
+# ---- distance matching (ZIP code -> map point, from the free zippopotam.us lookup; no key needed)
+_zip_cache: dict = {}
+
+
+def zip_from(text: str) -> str:
+    """The last 5-digit ZIP in a typed address, or ''."""
+    found = re.findall(r"\b(\d{5})(?:-\d{4})?\b", text or "")
+    return found[-1] if found else ""
+
+
+async def zip_point(zip_code: str):
+    """(lat, lng) for a US ZIP code, or None if it can't be found."""
+    z = (zip_code or "").strip()[:5]
+    if not re.fullmatch(r"\d{5}", z):
+        return None
+    if z in _zip_cache:
+        return _zip_cache[z]
+    point = None
+    try:
+        async with httpx.AsyncClient(timeout=8) as client:
+            r = await client.get(f"https://api.zippopotam.us/us/{z}")
+        if r.status_code == 200:
+            place = (r.json().get("places") or [{}])[0]
+            point = (float(place["latitude"]), float(place["longitude"]))
+    except Exception as e:
+        B._log().error("ZIP lookup failed for %s: %s", z, type(e).__name__)
+        return None
+    _zip_cache[z] = point
+    return point
+
+
+async def zip_fields(zip_code: str) -> dict:
+    point = await zip_point(zip_code)
+    return {"zip": (zip_code or "").strip()[:5], "lat": point[0] if point else None, "lng": point[1] if point else None}
+
+
+def miles(a_lat, a_lng, b_lat, b_lng) -> float:
+    r = 3958.8
+    p1, p2 = math.radians(a_lat), math.radians(b_lat)
+    dp, dl = math.radians(b_lat - a_lat), math.radians(b_lng - a_lng)
+    h = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * r * math.asin(math.sqrt(h))

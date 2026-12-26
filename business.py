@@ -208,6 +208,8 @@ class StaffRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=80)
     phone: str = Field(default="", max_length=30)
     email: str = Field(default="", max_length=120)
+    zip: str = Field(default="", max_length=10)
+    travel_miles: int = Field(default=25, ge=1, le=500)
     role: str = Field(default="", max_length=60)
     pin: str = Field(default="", pattern=r"^(|\d{4,6})$")
     hourly_rate: int = Field(default=0, ge=0, le=100_000)
@@ -468,7 +470,7 @@ def register(app, *, account_user, auth_headers, supabase_url, logger, send_emai
     async def biz_staff(authorization: str = Header(default="")):
         user = await current_user(authorization)
         acct = await account_for(user)
-        rows = await _db("GET", f"biz_staff?owner_id=eq.{user['id']}&select=id,name,phone,email,role,hourly_rate,active&order=name.asc")
+        rows = await _db("GET", f"biz_staff?owner_id=eq.{user['id']}&select=id,name,phone,email,zip,travel_miles,role,hourly_rate,active&order=name.asc")
         open_rows = await _db("GET", f"biz_punches?owner_id=eq.{user['id']}&out_at=is.null&select=staff_id,in_at")
         on = {r["staff_id"]: r["in_at"] for r in open_rows}
         for r in rows:
@@ -485,8 +487,10 @@ def register(app, *, account_user, auth_headers, supabase_url, logger, send_emai
             count = len(await _db("GET", f"biz_staff?owner_id=eq.{user['id']}&active=eq.true&select=id"))
             if count >= TRIAL_STAFF:
                 raise HTTPException(status_code=402, detail=f"The free trial includes {TRIAL_STAFF} staff. Upgrade to All Access Business for your whole team.")
+        import staffing_profiles as SP
         rows = await _db("POST", "biz_staff", {"owner_id": user["id"], "name": req.name.strip(), "phone": req.phone.strip(), "email": req.email.strip().lower(), "role": req.role.strip(),
-                                               "pin_hash": pin_hash(user["id"], req.pin), "hourly_rate": req.hourly_rate},
+                                               "pin_hash": pin_hash(user["id"], req.pin), "hourly_rate": req.hourly_rate,
+                                               "travel_miles": req.travel_miles, **(await SP.zip_fields(req.zip))},
                          prefer="return=representation")
         return {"id": rows[0]["id"]}
 
@@ -494,8 +498,9 @@ def register(app, *, account_user, auth_headers, supabase_url, logger, send_emai
     async def biz_update_staff(sid: str, req: StaffRequest, authorization: str = Header(default="")):
         user = await current_user(authorization)
         await _own_staff(user, sid)
+        import staffing_profiles as SP
         values = {"name": req.name.strip(), "phone": req.phone.strip(), "email": req.email.strip().lower(), "role": req.role.strip(),
-                  "hourly_rate": req.hourly_rate, "active": req.active}
+                  "hourly_rate": req.hourly_rate, "active": req.active, "travel_miles": req.travel_miles, **(await SP.zip_fields(req.zip))}
         if req.pin:
             values["pin_hash"] = pin_hash(user["id"], req.pin)
         await _db("PATCH", f"biz_staff?id=eq.{sid}", values)

@@ -38,6 +38,8 @@ class ApplyRequest(BaseModel):
     name: str = Field(..., min_length=2, max_length=80)
     email: str = Field(..., min_length=5, max_length=120)
     phone: str = Field(default="", max_length=30)
+    zip: str = Field(..., pattern=r"^\d{5}$")
+    travel_miles: int = Field(default=25, ge=1, le=500)
     role: str = Field(..., min_length=1, max_length=40)
     note: str = Field(default="", max_length=500)
     docs: list[ApplyDoc] = Field(default_factory=list, max_length=6)
@@ -92,9 +94,9 @@ async def alert_nurses(owner: str, shifts: list) -> int:
         return 0
     acct = await _account(owner)
     tz = await _tz(owner)
-    facs = {f["id"]: f for f in await B._db("GET", f"biz_facilities?owner_id=eq.{owner}&select=id,name,address")}
+    facs = {f["id"]: f for f in await B._db("GET", f"biz_facilities?owner_id=eq.{owner}&select=id,name,address,lat,lng")}
     roles = {s["role"] for s in shifts}
-    staff = [p for p in await B._db("GET", f"biz_staff?owner_id=eq.{owner}&active=eq.true&email=neq.&select=id,name,email,role,alert_key")
+    staff = [p for p in await B._db("GET", f"biz_staff?owner_id=eq.{owner}&active=eq.true&email=neq.&select=id,name,email,role,alert_key,lat,lng,travel_miles")
              if p.get("role") in roles]
     if not staff:
         return 0
@@ -103,7 +105,19 @@ async def alert_nurses(owner: str, shifts: list) -> int:
     sent = 0
     for person in staff[:MAX_ALERTS]:
         mine = [c for c in creds if c["staff_id"] == person["id"]]
-        fit = [s for s in shifts if s["role"] == person["role"] and not N.credential_gaps(s["role"], mine, B._ts(s["starts_at"]).date(), rules["roles"])]
+        def away(s):
+            f = facs.get(s.get("facility_id")) or {}
+            if None in (f.get("lat"), f.get("lng"), person.get("lat"), person.get("lng")):
+                return None                     # no ZIP on one side: don't leave them out
+            return P.miles(person["lat"], person["lng"], f["lat"], f["lng"])
+        fit = []
+        for s in shifts:
+            if s["role"] != person["role"] or N.credential_gaps(s["role"], mine, B._ts(s["starts_at"]).date(), rules["roles"]):
+                continue
+            d = away(s)
+            if d is not None and d > (person.get("travel_miles") or 25):
+                continue
+            fit.append({**s, "_miles": d})
         if not fit:
             continue
         key = person.get("alert_key")
@@ -114,7 +128,7 @@ async def alert_nurses(owner: str, shifts: list) -> int:
         for s in fit[:10]:
             f = facs.get(s.get("facility_id")) or {}
             link = f"{B.APP_URL}/clock.html?claim={s['id']}&s={person['id']}&key={key}"
-            lines.append(f"{s['role']} at {f.get('name', 'a ' + rules['words']['place'])}\n{_when(s['starts_at'], tz)} to {B._ts(s['ends_at']).astimezone(tz).strftime('%-I:%M %p')}"
+            lines.append(f"{s['role']} at {f.get('name', 'a ' + rules['words']['place'])}" + (f" ({round(s['_miles'])} miles from you)" if s.get("_miles") is not None else "") + f"\n{_when(s['starts_at'], tz)} to {B._ts(s['ends_at']).astimezone(tz).strftime('%-I:%M %p')}"
                          + (f"\n{s['note']}" if s.get("note") else "") + f"\nTake this shift: {link}")
         first = person["name"].split()[0]
         try:
@@ -195,7 +209,8 @@ def register(app, *, logger):
         pin = req.pin or f"{secrets.randbelow(9000) + 1000}"
         staff = await B._db("POST", "biz_staff", {"owner_id": user["id"], "name": ap["name"], "phone": ap["phone"], "email": ap["email"],
                                                   "role": ap["role"], "pin_hash": B.pin_hash(user["id"], pin), "hourly_rate": req.hourly_rate,
-                                                  "alert_key": secrets.token_hex(16)}, prefer="return=representation")
+                                                  "alert_key": secrets.token_hex(16), "travel_miles": ap.get("travel_miles") or 25,
+                                                  **(await P.zip_fields(ap.get("zip") or ""))}, prefer="return=representation")
         sid = staff[0]["id"]
         creds = [{"owner_id": user["id"], "staff_id": sid, "kind": d.get("kind"), "number": d.get("number") or "", "state": d.get("state") or "",
                   "expires_on": N._date_or_none(d.get("expires_on") or ""), "photo": d.get("photo") or None, "verified_on": None,
@@ -271,10 +286,12 @@ def register(app, *, logger):
                 row["photo"] = await T.upload_photo(owner, d.photo, "applicants")
             docs.append(row)
         await B._db("POST", "biz_applicants", {"owner_id": owner, "name": req.name.strip(), "email": email, "phone": req.phone.strip(),
+                                               "zip": req.zip, "travel_miles": req.travel_miles,
                                                "role": req.role, "docs": docs, "note": req.note.strip()})
         if acct.get("email"):
             asyncio.create_task(B._ctx["send_email"](acct["email"], f"New {rules['words']['worker']} application: {req.name.strip()} ({req.role})",
                 f"{req.name.strip()} applied as a {req.role}.\nEmail: {email}\nPhone: {req.phone.strip() or '-'}\n"
+                f"Lives in ZIP {req.zip}, will travel up to {req.travel_miles} miles\n"
                 f"Documents: {', '.join(d['kind'] for d in docs) or 'none'}\n\n"
                 "Check their documents (for nurses, look up the license with the state board of nursing), then approve them in the Staffing tab:\n"
                 f"{B.APP_URL}"))

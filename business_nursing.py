@@ -50,6 +50,7 @@ class CredentialRequest(BaseModel):
 class FacilityRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=120)
     address: str = Field(default="", max_length=300)
+    zip: str = Field(default="", max_length=10)
     contact_name: str = Field(default="", max_length=120)
     email: str = Field(default="", max_length=120)
     phone: str = Field(default="", max_length=30)
@@ -234,6 +235,7 @@ def register(app, *, logger):
     async def biz_add_facility(req: FacilityRequest, authorization: str = Header(default="")):
         user = await B.current_user(authorization)
         rows = await B._db("POST", "biz_facilities", {"owner_id": user["id"], "name": req.name.strip(), "address": req.address.strip(),
+                                                      **(await P.zip_fields(req.zip or P.zip_from(req.address))),
                                                       "contact_name": req.contact_name.strip(), "email": req.email.strip().lower(),
                                                       "phone": req.phone.strip(), "rates": _clean_rates(req.rates, (await P.rules_for(user["id"]))["roles"]), "notes": req.notes.strip()},
                            prefer="return=representation")
@@ -245,7 +247,8 @@ def register(app, *, logger):
         if not B._uuid_ok(fid):
             raise HTTPException(status_code=404, detail="Not found.")
         await B._db("PATCH", f"biz_facilities?id=eq.{fid}&owner_id=eq.{user['id']}", {
-            "name": req.name.strip(), "address": req.address.strip(), "contact_name": req.contact_name.strip(),
+            "name": req.name.strip(), "address": req.address.strip(), **(await P.zip_fields(req.zip or P.zip_from(req.address))),
+            "contact_name": req.contact_name.strip(),
             "email": req.email.strip().lower(), "phone": req.phone.strip(), "rates": _clean_rates(req.rates, (await P.rules_for(user["id"]))["roles"]),
             "notes": req.notes.strip(), "active": req.active})
         return {"ok": True}
