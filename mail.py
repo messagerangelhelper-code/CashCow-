@@ -116,8 +116,32 @@ def _brevo_send(raw: bytes, to_addr: str) -> str:
 
 
 def ses_ready() -> bool:
-    """True when email can go out: through your Gmail (preferred when its app password is set) or Amazon SES."""
-    return brevo_ready() or gmail_ready() or bool(SES_KEY_ID and SES_SECRET and MAIL_FROM)
+    """True when email can go out through any of the senders (Amazon SES, Gmail or Brevo)."""
+    return brevo_ready() or gmail_ready() or aws_ready()
+
+
+def aws_ready() -> bool:
+    return bool(SES_KEY_ID and SES_SECRET and MAIL_FROM)
+
+
+# Which sender goes first. Render setting MAIL_PROVIDER:
+#   ses   (default) Amazon SES first; if SES refuses an email, your Gmail is tried next.
+#   brevo Brevo first (the old way; use it once Brevo's review is over), then Gmail, then SES.
+#   gmail Gmail first, then SES.
+#   auto  the order used before Dec 26: Brevo, Gmail, SES.
+# Brevo is never used as a backup for SES or Gmail, because a paused Brevo account can drop mail.
+MAIL_PROVIDER = (os.environ.get("MAIL_PROVIDER") or "ses").strip().lower()
+
+
+def send_order() -> list:
+    if MAIL_PROVIDER in ("brevo", "auto"):
+        order = ["brevo", "gmail", "ses"]
+    elif MAIL_PROVIDER == "gmail":
+        order = ["gmail", "ses"]
+    else:
+        order = ["ses", "gmail"]
+    ready = {"brevo": brevo_ready, "gmail": gmail_ready, "ses": aws_ready}
+    return [name for name in order if ready[name]()]
 
 
 def _gmail_send(raw: bytes, to_addr: str) -> str:
@@ -197,20 +221,37 @@ class SESError(Exception):
         self.retry = retry
 
 
-async def ses_send_raw(raw: bytes, to_addr: str) -> str:
-    """Sends one finished email through Gmail when its app password is set, otherwise Amazon SES."""
-    if brevo_ready():
+async def ses_send_raw(raw: bytes, to_addr: str, fallback: bool = True) -> str:
+    """Sends one finished email. Every CashCow email goes through here (campaigns, Business shift
+    alerts, worker PINs, video call invites, AnswerPro). The order comes from MAIL_PROVIDER.
+    fallback=False (campaigns) uses only the first sender, so a bulk send never spills into your Gmail."""
+    order = send_order()
+    if not fallback:
+        order = order[:1]
+    if not order:
+        raise SESError("No email sender is set up yet (Amazon SES, Gmail or Brevo).")
+    errors = []
+    for name in order:
         try:
-            return await asyncio.to_thread(_brevo_send, raw, to_addr)
+            if name == "brevo":
+                return await asyncio.to_thread(_brevo_send, raw, to_addr)
+            if name == "gmail":
+                return await asyncio.to_thread(_gmail_send, raw, to_addr)
+            return await _aws_send(raw, to_addr)
         except Exception as e:
-            raise SESError(f"Brevo couldn't send it ({type(e).__name__}: {str(e)[:150]}).", retry=True)
-    if gmail_ready():
-        try:
-            return await asyncio.to_thread(_gmail_send, raw, to_addr)
-        except Exception as e:
-            raise SESError(f"Gmail couldn't send it ({type(e).__name__}: {str(e)[:150]}).", retry=True)
-    if not ses_ready():
-        raise SESError("Amazon SES isn't connected yet.")
+            label = {"brevo": "Brevo", "gmail": "Gmail", "ses": "Amazon SES"}[name]
+            text = str(e)[:200] if isinstance(e, SESError) else f"{type(e).__name__}: {str(e)[:150]}"
+            errors.append(f"{label}: {text}")
+            try:
+                _log().warning("Email to one address failed through %s (%s)%s", label, text,
+                               "; trying the next sender" if name != order[-1] else "")
+            except Exception:
+                pass
+    raise SESError("Email couldn't be sent. " + " | ".join(errors), retry=True)
+
+
+async def _aws_send(raw: bytes, to_addr: str) -> str:
+    """Sends one finished email through Amazon SES, from MAIL_FROM."""
     url = f"https://email.{SES_REGION}.amazonaws.com/v2/email/outbound-emails"
     body = json.dumps({
         "FromEmailAddress": MAIL_FROM,
@@ -243,6 +284,64 @@ async def ses_send_raw(raw: bytes, to_addr: str) -> str:
             continue
         raise SESError(f"Amazon SES said no ({resp.status_code}): {msg}")
     raise SESError("Amazon SES is busy. Try again shortly.", retry=True)
+
+
+async def ses_account_check() -> None:
+    """Startup check (reads only, sends nothing): is SES out of the sandbox, is sending on,
+    and is the MAIL_FROM domain verified? Results go to the log."""
+    if not aws_ready():
+        _log().info("SES check: AWS keys or MAIL_FROM not set")
+        return
+    domain = parseaddr(MAIL_FROM)[1].rpartition("@")[2]
+    base = f"https://email.{SES_REGION}.amazonaws.com/v2/email"
+    for what, url in (("account", f"{base}/account"), ("domain", f"{base}/identities/{quote(domain, safe='')}"),
+                      ("address", f"{base}/identities/{quote(parseaddr(MAIL_FROM)[1], safe='')}")):
+        try:
+            headers = sigv4_headers("GET", url, b"", SES_REGION, "ses", SES_KEY_ID, SES_SECRET)
+            async with httpx.AsyncClient(timeout=15) as client:
+                resp = await client.get(url, headers=headers)
+            if resp.status_code != 200:
+                _log().info("SES check %s: HTTP %s %s", what, resp.status_code, resp.text[:160])
+                continue
+            d = resp.json()
+            if what == "account":
+                q = d.get("SendQuota") or {}
+                _log().info("SES check account: region=%s production access=%s sending enabled=%s status=%s "
+                            "daily quota=%s sent last 24h=%s",
+                            SES_REGION, d.get("ProductionAccessEnabled"), d.get("SendingEnabled"),
+                            d.get("EnforcementStatus"), q.get("Max24HourSend"), q.get("SentLast24Hours"))
+            else:
+                _log().info("SES check %s: verified for sending=%s status=%s dkim=%s",
+                            what, d.get("VerifiedForSendingStatus"), d.get("VerificationStatus"),
+                            (d.get("DkimAttributes") or {}).get("Status"))
+        except Exception as e:
+            _log().info("SES check %s failed: %s", what, type(e).__name__)
+
+
+# One test email per server start to the CashCow Mail admin address(es), only until this date,
+# to prove the switch to SES works. After this date nothing is sent at startup.
+SELFTEST_UNTIL = "2026-12-28"
+
+
+async def ses_selftest() -> None:
+    try:
+        if _dt.date.today().isoformat() > SELFTEST_UNTIL or not MAIL_ADMIN_EMAILS or not aws_ready():
+            return
+        await asyncio.sleep(20)
+        for to in sorted(MAIL_ADMIN_EMAILS):
+            msg = EmailMessage()
+            msg["From"] = MAIL_FROM
+            msg["To"] = to
+            msg["Subject"] = "CashCow mail test: sent through Amazon SES"
+            msg.set_content("This is a test from your CashCow server. If you can read it, CashCow Business "
+                            "alerts, worker PINs and video call invites are going out through Amazon SES.\n")
+            try:
+                mid = await _aws_send(msg.as_bytes(policy=policy.SMTP), to)
+                _log().info("SES self-test: sent through Amazon SES (message id %s)", mid or "none")
+            except Exception as e:
+                _log().warning("SES self-test: Amazon SES refused it (%s)", str(e)[:200])
+    except Exception as e:
+        _log().warning("SES self-test error: %s", type(e).__name__)
 
 
 # ---------------------------------------------------------------- writing the email
@@ -984,7 +1083,7 @@ async def _run_campaign(cid: str):
                 start = time.time()
                 ok, message_id, error = True, "", None
                 try:
-                    message_id = await ses_send_raw(build_email(campaign, person), person["email"])
+                    message_id = await ses_send_raw(build_email(campaign, person), person["email"], fallback=False)
                 except SESError as e:
                     ok, error = False, str(e)
                 except Exception as e:  # never let one address stop the campaign
@@ -1093,7 +1192,9 @@ def register(app, *, account_user, auth_headers, supabase_url, check_rate_limit,
     logger.info("Brevo key shape: login ends @smtp-brevo.com=%s, key starts xsmtpsib-=%s, key starts xkeysib-=%s, key length=%s",
                 BREVO_SMTP_LOGIN.endswith("@smtp-brevo.com"), BREVO_SMTP_KEY.startswith("xsmtpsib-"),
                 BREVO_SMTP_KEY.startswith("xkeysib-"), len(BREVO_SMTP_KEY))
-    logger.info("Sending through: %s", "Brevo" if brevo_ready() else "Gmail" if gmail_ready() else "Amazon SES")
+    logger.info("Sending through: %s (MAIL_PROVIDER=%s)",
+                " then ".join({"brevo": "Brevo", "gmail": "Gmail", "ses": "Amazon SES"}[n] for n in send_order()) or "nothing",
+                MAIL_PROVIDER)
     logger.info("SES key shape: id length=%s starts AKIA=%s, secret length=%s secret chars ok=%s, same as id=%s",
                 len(SES_KEY_ID), SES_KEY_ID.startswith("AKIA"), len(SES_SECRET),
                 bool(re.fullmatch(r"[A-Za-z0-9+/]{40}", SES_SECRET)), SES_SECRET == SES_KEY_ID)
@@ -1103,6 +1204,8 @@ def register(app, *, account_user, auth_headers, supabase_url, check_rate_limit,
         @on_event("startup")
         async def _start_mail_loop():
             asyncio.create_task(_tick_loop())
+            asyncio.create_task(ses_account_check())
+            asyncio.create_task(ses_selftest())
 
     async def admin(request: Request) -> dict:
         user = await account_user(request.headers.get("authorization", ""))
