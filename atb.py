@@ -248,13 +248,20 @@ async def seed_printful(logger):
                 url = f"{PUBLIC_API}/api/atb/pf-file/{card_id}.png?k={_pf_file_key(card_id)}"
                 body = {"sync_product": {"name": name},
                         "sync_variants": [{"variant_id": v["id"], "retail_price": price, "files": [{"url": url}]} for v in variants]}
-                try:
-                    await _pf("POST", "/store/products", json=body)
-                    made += 1
-                    logger.info("Printful seed: added %s", name)
-                except Exception as e:
-                    logger.error("Printful seed: %s failed: %s", name, e)
-                await asyncio.sleep(1.5)
+                for attempt in range(5):  # Printful allows about 10 new products a minute
+                    try:
+                        await _pf("POST", "/store/products", json=body)
+                        made += 1
+                        logger.info("Printful seed: added %s", name)
+                        break
+                    except Exception as e:
+                        m = re.search(r"Printful 429.*?(\d+) seconds", str(e))
+                        if m and attempt < 4:
+                            await asyncio.sleep(int(m.group(1)) + 3)
+                            continue
+                        logger.error("Printful seed: %s failed: %s", name, e)
+                        break
+                await asyncio.sleep(6.5)
         _cache["data"] = None
         logger.info("Printful seed: done, %s products added", made)
     except Exception as e:
