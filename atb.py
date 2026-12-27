@@ -41,6 +41,12 @@ FILES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "atb_files"
 TONES = [
     {"id": "well-done", "name": "Well Done, Good and Faithful Servant", "text": "Spoken scripture · Matthew 25:21",
      "price": 199, "preview": "https://messengerangelhelper.com/allthingsbiblical/previews/well-done.mp3"},
+    {"id": "no-weapon", "name": "No Weapon Formed Against Me Shall Prosper", "text": "Spoken scripture · Isaiah 54:17",
+     "price": 199, "preview": "https://messengerangelhelper.com/allthingsbiblical/previews/no-weapon.mp3"},
+    {"id": "new-every-morning", "name": "His Mercies Are New Every Morning", "text": "Spoken scripture · Lamentations 3:22-23",
+     "price": 199, "preview": "https://messengerangelhelper.com/allthingsbiblical/previews/new-every-morning.mp3"},
+    {"id": "plead-the-blood", "name": "I Plead the Blood of Jesus", "text": "Spoken declaration",
+     "price": 199, "preview": "https://messengerangelhelper.com/allthingsbiblical/previews/plead-the-blood.mp3"},
 ]
 TONE_BY_ID = {t["id"]: t for t in TONES}
 MIME = {"mp3": "audio/mpeg", "m4r": "audio/x-m4r", "png": "image/png"}
