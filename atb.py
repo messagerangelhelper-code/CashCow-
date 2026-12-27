@@ -15,6 +15,8 @@ Settings (Render environment variables):
 """
 
 import asyncio
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -23,6 +25,7 @@ import time
 import httpx
 import stripe
 from fastapi import HTTPException, Request
+from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 PRINTFUL_TOKEN = os.environ.get("PRINTFUL_API_TOKEN", "").strip()
@@ -208,6 +211,56 @@ async def load_products(force: bool = False) -> dict:
     return data
 
 
+# ---- One-time: put the New Year cards on Printful mugs, T-shirts and greeting cards ----
+# Runs at startup only while ATB_PF_SEED=1. Skips any product that already exists by name, so a rerun never duplicates.
+SEED_TYPES = [  # (label, how to find it in Printful's catalog, which variants, retail price)
+    ("Mug", lambda p: "white glossy mug" in p["title"].lower(), lambda v: "11" in (v.get("size") or v.get("name") or ""), "19.99"),
+    ("T-Shirt", lambda p: "bella + canvas 3001" in p["title"].lower(),
+     lambda v: (v.get("color") or "").lower() == "black" and (v.get("size") or "") in ("S", "M", "L", "XL", "2XL"), "27.99"),
+    ("Greeting Card", lambda p: "greeting card" in p["title"].lower(), lambda v: True, "6.99"),
+]
+
+
+def _pf_file_key(card_id: str) -> str:
+    return hmac.new(bytes.fromhex(ATB_FILES_KEY), b"pf-file:" + card_id.encode(), hashlib.sha256).hexdigest()[:32]
+
+
+async def seed_printful(logger):
+    try:
+        existing = {p.get("name") for p in (await _pf("GET", "/store/products", params={"limit": 100}) or [])}
+        catalog = await _pf("GET", "/products") or []
+        made = 0
+        for label, find, pick, price in SEED_TYPES:
+            prod = next((p for p in catalog if find(p) and not p.get("is_discontinued")), None)
+            if not prod:
+                logger.error("Printful seed: no catalog product for %s", label)
+                continue
+            variants = [v for v in ((await _pf("GET", f"/products/{prod['id']}")) or {}).get("variants", []) if pick(v)]
+            if label == "Greeting Card":  # one size: 5x7 if offered
+                variants = sorted(variants, key=lambda v: 0 if re.search(r"5\D{0,3}[x×]\D{0,3}7", v.get("size") or v.get("name") or "") else 1)[:1]
+            if not variants:
+                logger.error("Printful seed: no variants for %s (%s)", label, prod.get("title"))
+                continue
+            for card_id, card_name, ref in CARDS:
+                name = f"{card_name} {label}"
+                if name in existing:
+                    continue
+                url = f"{PUBLIC_API}/api/atb/pf-file/{card_id}.png?k={_pf_file_key(card_id)}"
+                body = {"sync_product": {"name": name},
+                        "sync_variants": [{"variant_id": v["id"], "retail_price": price, "files": [{"url": url}]} for v in variants]}
+                try:
+                    await _pf("POST", "/store/products", json=body)
+                    made += 1
+                    logger.info("Printful seed: added %s", name)
+                except Exception as e:
+                    logger.error("Printful seed: %s failed: %s", name, e)
+                await asyncio.sleep(1.5)
+        _cache["data"] = None
+        logger.info("Printful seed: done, %s products added", made)
+    except Exception as e:
+        logger.error("Printful seed stopped: %s", e)
+
+
 def _digital_links(session_id: str, meta: dict) -> tuple:
     """(cards [{name, png}], book link or '') that a paid session unlocks."""
     g = _granted(meta)
@@ -327,6 +380,19 @@ def register(app, *, send_email, logger):
                 bool(PRINTFUL_TOKEN), len(_tones_on_sale()), len(_digital_on_sale()), AUTO_CONFIRM, SHIPPING_CENTS)
     if not PRINTFUL_TOKEN and not ATB_FILES_KEY:
         return
+
+    @app.get("/api/atb/pf-file/{card_id}.png")
+    async def atb_pf_file(card_id: str, k: str = ""):
+        """The full-size card file, only for Printful's download during the one-time seed."""
+        if (DIGITAL_BY_ID.get(card_id, {}).get("kind") != "card" or not ATB_FILES_KEY
+                or not hmac.compare_digest(k, _pf_file_key(card_id))):
+            raise HTTPException(status_code=404, detail="Not found.")
+        return Response(_read_tone(card_id, "png"), media_type="image/png")
+
+    @app.on_event("startup")
+    async def _start_printful_seed():
+        if os.environ.get("ATB_PF_SEED", "").strip() == "1" and PRINTFUL_TOKEN and ATB_FILES_KEY:
+            asyncio.create_task(seed_printful(logger))
 
     @app.on_event("startup")
     async def _start_atb_sweep():
