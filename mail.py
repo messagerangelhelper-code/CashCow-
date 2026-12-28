@@ -320,7 +320,7 @@ async def ses_account_check() -> None:
 
 # One test email per server start to the CashCow Mail admin address(es), only until this date,
 # to prove the switch to SES works. After this date nothing is sent at startup.
-SELFTEST_UNTIL = "2026-12-28"
+SELFTEST_UNTIL = "2027-01-10"
 
 
 async def ses_selftest() -> None:
