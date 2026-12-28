@@ -54,7 +54,7 @@ MAIL_FROM = (os.environ.get("MAIL_FROM") or "").strip()
 MAIL_REPLY_TO = (os.environ.get("MAIL_REPLY_TO") or "").strip()
 MAIL_POSTAL_ADDRESS = (os.environ.get("MAIL_POSTAL_ADDRESS") or "").strip()
 MAIL_ADMIN_EMAILS = {e.strip().lower() for e in (os.environ.get("MAIL_ADMIN_EMAILS") or "").split(",") if e.strip()}
-MAIL_WEBHOOK_KEY = (os.environ.get("MAIL_WEBHOOK_KEY") or "").strip()
+MAIL_WEBHOOK_KEY = (os.environ.get("MAIL_WEBHOOK_KEY") or "").strip().strip("'\"").strip()
 MAIL_FORWARD_TO = (os.environ.get("MAIL_FORWARD_TO") or "").strip()
 MAIL_SNS_TOPICS = {t.strip() for t in (os.environ.get("MAIL_SNS_TOPIC_ARNS") or "").split(",") if t.strip()}
 MAIL_GUARD_ADDRESS = (os.environ.get("MAIL_GUARD_ADDRESS") or "").strip().lower()
@@ -1286,6 +1286,11 @@ def register(app, *, account_user, auth_headers, supabase_url, check_rate_limit,
     @app.post("/api/mail/sns/{key}")
     async def mail_sns(key: str, request: Request):
         if len(MAIL_WEBHOOK_KEY) < 16 or not hmac.compare_digest(key, MAIL_WEBHOOK_KEY):
+            # Never logs the key itself, only enough to see why the two don't match.
+            logger.warning("SNS call refused: key in the address doesn't match MAIL_WEBHOOK_KEY "
+                           "(address key length=%s, setting length=%s, same first 3=%s, same last 3=%s, same ignoring case=%s)",
+                           len(key), len(MAIL_WEBHOOK_KEY), key[:3] == MAIL_WEBHOOK_KEY[:3],
+                           key[-3:] == MAIL_WEBHOOK_KEY[-3:], key.lower() == MAIL_WEBHOOK_KEY.lower())
             raise HTTPException(status_code=404, detail="Not found.")
         raw = await request.body()
         if len(raw) > 200_000:
