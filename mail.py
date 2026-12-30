@@ -1236,6 +1236,7 @@ button{{font:inherit;font-weight:700;background:#3C3489;color:#fff;border:0;bord
 
 
 _TOKEN_RE = re.compile(r"^[0-9a-f]{36}$")
+_REPLY_ADDR_RE = re.compile(r"^[^@\s<>\r\n]+@[^@\s<>\r\n]+\.[^@\s<>\r\n]+$")
 
 
 # ---------------------------------------------------------------- request bodies
@@ -1281,6 +1282,10 @@ class PreviewRequest(BaseModel):
 
 class InboxUpdate(BaseModel):
     status: str
+
+
+class InboxReply(BaseModel):
+    body: str
 
 
 class GuardAddress(BaseModel):
@@ -1589,6 +1594,44 @@ def register(app, *, account_user, auth_headers, supabase_url, check_rate_limit,
         await admin(request)
         await rpc("mail_inbox_update", {"p_id": uuid_or_404(mid), "p_status": payload.status[:10]})
         return {"ok": True}
+
+    @app.post("/api/mail/admin/inbox/{mid}/reply")
+    async def mail_inbox_reply(mid: str, payload: InboxReply, request: Request):
+        """Sends a plain one-to-one reply to a message in the mail room inbox, from your CashCow address."""
+        await admin(request)
+        mid = uuid_or_404(mid)
+        text = (payload.body or "").strip()
+        if not text:
+            raise HTTPException(status_code=400, detail="Write your reply first.")
+        if len(text) > 20000:
+            raise HTTPException(status_code=400, detail="That reply is too long.")
+        msgs = await rpc("mail_inbox_list", {"p_limit": 200}) or []
+        m = next((x for x in msgs if str(x.get("id")) == mid), None)
+        if not m:
+            raise HTTPException(status_code=404, detail="That message isn't in the inbox anymore.")
+        to_addr = (m.get("from_addr") or "").strip()
+        if not _REPLY_ADDR_RE.match(to_addr):
+            raise HTTPException(status_code=400, detail="This message has no email address to reply to.")
+        subj = (m.get("subject") or "").strip() or "Your message"
+        if not subj.lower().startswith("re:"):
+            subj = "Re: " + subj
+        msg = EmailMessage()
+        msg["From"] = MAIL_FROM
+        msg["To"] = formataddr(((m.get("from_name") or "").strip(), to_addr))
+        if MAIL_REPLY_TO:
+            msg["Reply-To"] = MAIL_REPLY_TO
+        msg["Subject"] = subj[:200]
+        msg.set_content(text)
+        try:
+            await ses_send_raw(msg.as_bytes(policy=policy.SMTP), to_addr)
+        except Exception as e:
+            _log().error("Inbox reply failed: %s", e)
+            raise HTTPException(status_code=502, detail="Your reply couldn't be sent. Please try again.")
+        try:
+            await rpc("mail_inbox_update", {"p_id": mid, "p_status": "done"})
+        except Exception:
+            pass
+        return {"ok": True, "to": to_addr}
 
     # ----- ScamShield Email Guard settings (any signed-in CashCow account) -----
 
