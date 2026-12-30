@@ -1009,6 +1009,112 @@ WELCOME_EMAIL = {
 }
 
 
+GUIDE_URL = f"{SITE_URL}/guides/graphene-production-checklist.pdf"
+LH_PAGE = f"{SITE_URL}/latticehub.html"
+
+# Email funnels: a welcome for people who sign up with the tag, then follow-ups `days` after they confirm.
+FUNNELS = {
+    "latticehub": {
+        "confirm_subject": "Confirm to get your Graphene Production Checklist",
+        "confirm_line": "Tap this link to confirm, and we'll send your free Graphene Production Checklist",
+        "page": ("<h1>You're in! ✅</h1><p>Your Graphene Production Checklist is ready, and a copy is on its way "
+                 f'to your inbox.</p><p><a href="{GUIDE_URL}">Download the checklist</a></p>'),
+        "welcome": {
+            "subject": "Your Graphene Production Checklist",
+            "preheader": "12 checks for steady quality, lower cost per kilo and faster sales.",
+            "body": "\n".join([
+                "# Your checklist is ready",
+                "",
+                "Hi {{first_name}},",
+                "",
+                "Thanks for confirming. Here is your free **Graphene Production Checklist**: 12 checks that "
+                "producers use to keep every batch in spec, know their true cost per kilo, and turn samples into orders.",
+                "",
+                f"[[Download the checklist|{GUIDE_URL}]]",
+                "",
+                "Over the next week I'll send two short emails: the three numbers that decide graphene profit, "
+                "and how one app can track all of them for you.",
+                "",
+                "Questions? Just reply. I read every email.",
+                "",
+                "Chris Johnson, CashCow",
+            ]),
+        },
+        "steps": [
+            (3, {
+                "subject": "The 3 numbers that decide graphene profit",
+                "preheader": "Yield, cost per sellable kilo, and out-of-spec rate.",
+                "body": "\n".join([
+                    "# The 3 numbers that decide graphene profit",
+                    "",
+                    "Hi {{first_name}},",
+                    "",
+                    "Every graphene producer we talk to is fighting the same three numbers:",
+                    "",
+                    "- **Yield:** a few points of yield change the cost of every kilo you sell.",
+                    "- **Cost per sellable kilo:** not cost per batch. Count only what passes and ships.",
+                    "- **Out-of-spec rate:** every batch that fails after it ships costs you a customer's trust.",
+                    "",
+                    "Most teams see these at month end, in spreadsheets. By then the money is gone.",
+                    "",
+                    "Checks 4, 7 and 9 on your checklist show how to see them every day.",
+                    "",
+                    f"[[Open your checklist|{GUIDE_URL}]]",
+                    "",
+                    "Chris Johnson, CashCow",
+                ]),
+            }),
+            (7, {
+                "subject": "See your plant on one screen",
+                "preheader": "A private walkthrough of LatticeHub, built for graphene makers.",
+                "body": "\n".join([
+                    "# See your plant on one screen",
+                    "",
+                    "Hi {{first_name}},",
+                    "",
+                    "We built **LatticeHub** for graphene and advanced-materials makers. It puts production, quality "
+                    "and sales in one app:",
+                    "",
+                    "- Every batch checked against your spec limits, with out-of-spec batches held before they ship",
+                    "- A Certificate of Analysis in one tap",
+                    "- Your true cost per sellable kilo, every day",
+                    "- An application finder and dosage calculator for your buyers, with sample requests built in",
+                    "- AI that warns you when a batch is drifting toward failing",
+                    "",
+                    "Want a private walkthrough with your own grades and spec limits? Reply to this email and "
+                    "we'll set up a 20-minute call.",
+                    "",
+                    f"[[Learn about LatticeHub|{LH_PAGE}]]",
+                    "",
+                    "Chris Johnson, CashCow",
+                ]),
+            }),
+        ],
+    },
+}
+
+
+def _funnel_for(tags) -> Optional[str]:
+    return next((t for t in (tags or []) if t in FUNNELS), None)
+
+
+async def funnel_tick() -> None:
+    """Sends any funnel follow-up that's due. Runs from the mail loop."""
+    if not ses_ready():
+        return
+    for tag, f in FUNNELS.items():
+        days = [d for d, _ in f["steps"]]
+        due = await rpc("mail_funnel_due", {"p_tag": tag, "p_steps": len(days), "p_days": days}) or []
+        for sub in due:
+            step = int(sub.get("step") or 0)
+            if not await rpc("mail_funnel_mark", {"p_id": sub["id"], "p_step": step}):
+                continue  # someone else already sent it
+            try:
+                await ses_send_raw(build_email(f["steps"][step][1], sub), sub["email"])
+            except Exception as e:
+                _log().error("Funnel email not sent (%s step %s): %s", tag, step + 1, type(e).__name__)
+
+
 async def start_subscribe(email: str, name: str, tags: list, source: str, ip: str) -> None:
     """Adds someone as 'pending' and emails them the confirm link (double opt-in).
     Used by the sign-up form and by lead forms when the person ticks the news box."""
@@ -1020,15 +1126,17 @@ async def start_subscribe(email: str, name: str, tags: list, source: str, ip: st
         return
     link = f"{_ctx['public_api']}/api/mail/confirm?t={res['token']}"
     first = (" " + name.split()[0]) if name else ""
+    fun = FUNNELS.get(_funnel_for(tags) or "")
+    line = fun["confirm_line"] if fun else "Tap this link to confirm you'd like CashCow tips and news by email"
     msg = EmailMessage()
     msg["From"] = MAIL_FROM or "CashCow <news@cashcowai.online>"
     msg["To"] = email
-    msg["Subject"] = "Please confirm your CashCow emails"
-    msg.set_content(f"Hi{first},\n\nTap this link to confirm you'd like CashCow tips and news by email:\n{link}\n\n"
+    msg["Subject"] = fun["confirm_subject"] if fun else "Please confirm your CashCow emails"
+    msg.set_content(f"Hi{first},\n\n{line}:\n{link}\n\n"
                     f"Didn't sign up? Just ignore this email and you won't hear from us.\n\n"
                     f"CashCow\n{MAIL_POSTAL_ADDRESS}\n")
     msg.add_alternative(
-        f'<p>Hi{html.escape(first)},</p><p>Tap the button to confirm you\'d like CashCow tips and news by email.</p>'
+        f'<p>Hi{html.escape(first)},</p><p>{html.escape(line.replace("Tap this link", "Tap the button"))}.</p>'
         f'<p><a href="{html.escape(link)}" style="display:inline-block;background:#D4A64A;color:#1c1c1c;'
         f'text-decoration:none;font-weight:bold;padding:12px 22px;border-radius:10px">Yes, sign me up</a></p>'
         f'<p style="color:#666;font-size:13px">Didn\'t sign up? Just ignore this email and you won\'t hear from us.'
@@ -1038,8 +1146,9 @@ async def start_subscribe(email: str, name: str, tags: list, source: str, ip: st
 
 async def send_welcome(sub: dict) -> None:
     """Sends the welcome email the first time someone confirms."""
+    fun = FUNNELS.get(_funnel_for(sub.get("tags")) or "")
     try:
-        await ses_send_raw(build_email(WELCOME_EMAIL, sub), sub["email"])
+        await ses_send_raw(build_email(fun["welcome"] if fun else WELCOME_EMAIL, sub), sub["email"])
     except Exception as e:
         _log().error("Welcome email not sent: %s", type(e).__name__)
 
@@ -1106,6 +1215,11 @@ async def _tick_loop():
             await tick()
         except Exception as e:
             _log().error("mail tick failed: %s", e)
+        if int(time.time()) // 60 % 15 == 0:  # follow-ups every 15 minutes
+            try:
+                await funnel_tick()
+            except Exception as e:
+                _log().error("mail funnel failed: %s", e)
 
 
 # ---------------------------------------------------------------- web pages people see
@@ -1256,7 +1370,10 @@ def register(app, *, account_user, auth_headers, supabase_url, check_rate_limit,
                          f'<p>Please sign up again on <a href="{SITE_URL}">cashcowai.online</a>.</p>', 400)
         if res.get("first") and res.get("token"):
             asyncio.create_task(send_welcome({"email": res["email"], "name": res.get("name") or "",
-                                              "token": res["token"]}))
+                                              "token": res["token"], "tags": res.get("tags") or []}))
+        fun = FUNNELS.get(_funnel_for(res.get("tags")) or "")
+        if fun:
+            return _page("You're in", fun["page"] + f'<p><a href="{SITE_URL}">Back to CashCow</a></p>')
         return _page("You're subscribed", "<h1>You're in! ✅</h1><p>Thanks for confirming. You'll get CashCow tips "
                      "and news by email. Every email has a one-tap unsubscribe link.</p>"
                      f'<p><a href="{SITE_URL}">Back to CashCow</a></p>')
