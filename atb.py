@@ -503,6 +503,9 @@ def register(app, *, send_email, logger):
             cards, book = _digital_links(payload.session_id, meta)
         return {"ok": bool(pf), "downloads": downloads, "cards": cards, "book": book}
 
+    from atb_talk import register_talk
+    register_talk(app, logger=logger, granted=_granted)
+
     @app.get("/api/atb/book")
     async def atb_book(order: str):
         """Whether an order unlocks the New Year Memories talking book (the book page asks before it opens)."""
@@ -516,7 +519,7 @@ def register(app, *, send_email, logger):
         if meta.get("app") != "atb" or s.get("payment_status") != "paid" or "ny-book" not in _granted(meta):
             raise HTTPException(status_code=403, detail="This book is for a paid order only.")
         name = ((s.get("customer_details") or {}).get("name") or "").split(" ")[0][:30]
-        return {"ok": True, "name": name}
+        return {"ok": True, "name": name, "talking": "ny-book-photo" in _granted(meta)}
 
     @app.get("/api/atb/download")
     async def atb_download(session_id: str, tone: str, fmt: str):
