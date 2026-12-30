@@ -73,7 +73,7 @@ APP_TAGS = {
     "caregiver": "My Caregiver Circle", "fixit": "My Fix-It Helper", "shopping": "My Shopping Helper",
     "community": "CashCow Community", "allaccess": "All Access news",
     "cashcow": "CashCow news", "facebook": "Facebook leads",
-    "leadreplyradar": "LeadReplyRadar", "platetrace": "PlateTrace",
+    "leadreplyradar": "LeadReplyRadar", "platetrace": "PlateTrace", "latticehub": "LatticeHub (graphene makers)",
 }
 MERGE_TAGS = {"first_name", "name", "email"}
 
