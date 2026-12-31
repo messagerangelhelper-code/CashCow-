@@ -1208,6 +1208,113 @@ async def _run_campaign(cid: str):
         _running.discard(cid)
 
 
+# ---------------------------------------------------------------- morning report (one email a day to the admin)
+
+REPORT_HOUR = int(os.environ.get("MAIL_REPORT_HOUR") or 7)        # local hour, America/Chicago
+REPORT_ON = (os.environ.get("MAIL_REPORT") or "1").strip() != "0"
+
+
+def _chicago_now() -> _dt.datetime:
+    from zoneinfo import ZoneInfo
+    return _dt.datetime.now(ZoneInfo("America/Chicago"))
+
+
+async def _stripe_sales(since: _dt.datetime) -> dict:
+    key = (os.environ.get("STRIPE_SECRET_KEY") or "").strip()
+    out = {"count": 0, "total": 0, "items": [], "ok": bool(key)}
+    if not key:
+        return out
+    params = {"limit": 100, "created[gte]": int(since.timestamp())}
+    try:
+        async with httpx.AsyncClient(timeout=20) as client:
+            r = await client.get("https://api.stripe.com/v1/charges", params=params, auth=(key, ""))
+        r.raise_for_status()
+        for c in r.json().get("data", []):
+            if c.get("status") != "succeeded" or c.get("refunded"):
+                continue
+            amt = (c.get("amount") or 0) - (c.get("amount_refunded") or 0)
+            out["count"] += 1
+            out["total"] += amt
+            if len(out["items"]) < 10:
+                out["items"].append(((c.get("description") or c.get("statement_descriptor") or "Sale")[:60], amt))
+    except Exception as e:
+        _log().error("Morning report: couldn't read Stripe sales: %s", e)
+        out["ok"] = False
+    return out
+
+
+def _report_email(day: str, d: dict, sales: dict, to_addr: str) -> bytes:
+    money = lambda c: f"${c / 100:,.2f}"
+    L = [f"CashCow morning report for {day}", "Here's what happened in the last 24 hours.", ""]
+    L.append("SALES")
+    if not sales["ok"]:
+        L.append("- Couldn't read Stripe this morning. Check the Stripe dashboard.")
+    elif sales["count"]:
+        L.append(f"- {sales['count']} sale(s), {money(sales['total'])} total")
+        L += [f"  - {n}: {money(a)}" for n, a in sales["items"]]
+    else:
+        L.append("- No sales yet today. Keep going!")
+    if d.get("purchases"):
+        L.append(f"- {len(d['purchases'])} app plan(s) unlocked: " +
+                 ", ".join(f"{p.get('app')} ({p.get('plan') or p.get('mode') or 'plan'})" for p in d["purchases"]))
+    L += ["", "EMAIL LIST"]
+    L.append(f"- {d.get('subscribers', 0)} new subscriber(s). {d.get('subscribers_total', 0)} on the list in all.")
+    if d.get("subscribers_by_tag"):
+        L.append("- New by app: " + ", ".join(f"{APP_TAGS.get(t, t)} {n}" for t, n in d["subscribers_by_tag"].items()))
+    L += ["", "MAIL ROOM INBOX"]
+    L.append(f"- {d.get('inbox_new', 0)} message(s) waiting for you.")
+    for m in d.get("inbox") or []:
+        warn = "" if m.get("verdict") == "safe" else " (be careful)"
+        L.append(f"  - {m.get('from_name') or m.get('from_addr')}: {m.get('subject') or '(no subject)'}{warn}")
+    L += ["", "LEADS"]
+    if d.get("leads"):
+        for x in d["leads"]:
+            L.append(f"- {x.get('name') or 'Someone'} via {x.get('source') or 'website'}: {x.get('topic') or ''}"
+                     + (f" (grade {x['grade']})" if x.get("grade") else ""))
+    else:
+        L.append("- No new leads.")
+    L += ["", "ANSWERPRO"]
+    L.append(f"- {d.get('calls', 0)} call(s)/chat(s), {d.get('calls_urgent', 0)} urgent, "
+             f"{d.get('appointments', 0)} appointment(s) booked.")
+    if d.get("problems_open"):
+        L += ["", f"NEEDS YOU: {d['problems_open']} problem report(s) still open."]
+    L += ["", "Have a great day!", "CashCow"]
+    msg = EmailMessage()
+    msg["From"] = MAIL_FROM
+    msg["To"] = to_addr
+    msg["Subject"] = (f"☀️ CashCow morning report: {sales['count']} sale(s), "
+                      f"{d.get('subscribers', 0)} new subscriber(s), {d.get('inbox_new', 0)} to read")[:200]
+    msg.set_content("\n".join(L))
+    return msg.as_bytes(policy=policy.SMTP)
+
+
+async def report_tick(force: bool = False) -> bool:
+    if not (REPORT_ON or force) or not MAIL_ADMIN_EMAILS or not MAIL_FROM:
+        return False
+    now = _chicago_now()
+    if not force and now.hour < REPORT_HOUR:
+        return False
+    day = now.date().isoformat()
+    if not force and not await rpc("cc_report_claim", {"p_day": day}):
+        return False
+    try:
+        since = now - _dt.timedelta(hours=24)
+        d = await rpc("cc_morning_report", {"p_since": since.isoformat()}) or {}
+        sales = await _stripe_sales(since)
+        for to in sorted(MAIL_ADMIN_EMAILS):
+            await ses_send_raw(_report_email(now.strftime("%A, %B %-d"), d, sales, to), to)
+        _log().info("Morning report sent for %s", day)
+        return True
+    except Exception as e:
+        _log().error("Morning report failed: %s", e)
+        if not force:
+            try:
+                await rpc("cc_report_release", {"p_day": day})
+            except Exception:
+                pass
+        return False
+
+
 async def _tick_loop():
     while True:
         await asyncio.sleep(60)
@@ -1220,6 +1327,11 @@ async def _tick_loop():
                 await funnel_tick()
             except Exception as e:
                 _log().error("mail funnel failed: %s", e)
+        if int(time.time()) // 60 % 10 == 0:  # morning report check every 10 minutes
+            try:
+                await report_tick()
+            except Exception as e:
+                _log().error("morning report check failed: %s", e)
 
 
 # ---------------------------------------------------------------- web pages people see
@@ -1593,6 +1705,14 @@ def register(app, *, account_user, auth_headers, supabase_url, check_rate_limit,
     async def mail_inbox_update(mid: str, payload: InboxUpdate, request: Request):
         await admin(request)
         await rpc("mail_inbox_update", {"p_id": uuid_or_404(mid), "p_status": payload.status[:10]})
+        return {"ok": True}
+
+    @app.post("/api/mail/admin/report/send")
+    async def mail_report_send(request: Request):
+        """Sends the morning report right now (for a test)."""
+        await admin(request)
+        if not await report_tick(force=True):
+            raise HTTPException(status_code=502, detail="The report couldn't be sent. Check the server log.")
         return {"ok": True}
 
     @app.post("/api/mail/admin/inbox/{mid}/reply")
