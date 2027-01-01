@@ -109,7 +109,7 @@ def _json_from(text: str):
 async def send_review_request(owner_id: str, name: str, email: str, customer_id: str = None) -> dict:
     acct = (await B._db("GET", f"biz_accounts?owner_id=eq.{owner_id}&select=*")) or [{}]
     acct = acct[0]
-    if not any(acct.get(k) for k in ("google_review_url", "yelp_review_url", "facebook_review_url")):
+    if not any(acct.get(k) for k in ("google_review_url", "trustpilot_review_url", "yelp_review_url", "facebook_review_url")):
         raise HTTPException(status_code=400, detail="Add at least one review link in My business first.")
     token = secrets.token_urlsafe(18)
     row = {"owner_id": owner_id, "customer_id": customer_id, "name": name, "email": email.lower(), "token": token}
@@ -141,6 +141,7 @@ class ReviewLinks(BaseModel):
     google_review_url: str = Field(default="", max_length=500)
     yelp_review_url: str = Field(default="", max_length=500)
     facebook_review_url: str = Field(default="", max_length=500)
+    trustpilot_review_url: str = Field(default="", max_length=500)
     auto_review: bool = False
 
 
@@ -209,7 +210,7 @@ def register(app, *, logger):
         user = await B.current_user(authorization)
         await B.account_for(user)
         vals = {}
-        for k in ("google_review_url", "yelp_review_url", "facebook_review_url"):
+        for k in ("google_review_url", "trustpilot_review_url", "yelp_review_url", "facebook_review_url"):
             v = getattr(req, k).strip()
             if v and not v.startswith("https://"):
                 raise HTTPException(status_code=400, detail="Review links must start with https://")
@@ -246,7 +247,7 @@ def register(app, *, logger):
         return rows[0], acct[0]
 
     def _links(acct: dict) -> list:
-        return [{"name": n, "url": acct[k]} for n, k in (("Google", "google_review_url"), ("Yelp", "yelp_review_url"),
+        return [{"name": n, "url": acct[k]} for n, k in (("Google", "google_review_url"), ("Trustpilot", "trustpilot_review_url"), ("Yelp", "yelp_review_url"),
                                                         ("Facebook", "facebook_review_url")) if acct.get(k)]
 
     @app.get("/api/biz/review/{token}")

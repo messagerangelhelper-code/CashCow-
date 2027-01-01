@@ -150,9 +150,9 @@ async def activity(owner_id: str, acct: dict, since: datetime) -> dict:
     lines = [f"Asked {_p(_n(asked), 'customer')} for a review",
              f"{_p(len(stars), 'customer')} rated you" + (f", {sum(stars) / len(stars):.1f} stars on average" if stars else "")]
     needs = [f"{unhappy} unhappy customer{'s' if unhappy != 1 else ''} left private feedback. Reach out today."] if unhappy else []
-    ready = bool(acct.get("google_review_url") or acct.get("yelp_review_url") or acct.get("facebook_review_url"))
+    ready = bool(acct.get("google_review_url") or acct.get("trustpilot_review_url") or acct.get("yelp_review_url") or acct.get("facebook_review_url"))
     if not ready:
-        needs.append("Add your Google review link in My business.")
+        needs.append("Add your review link (Google, Trustpilot or Facebook) in My business.")
     out["reviews"] = {"ready": ready, "lines": lines, "needs": needs}
 
     # social
@@ -278,8 +278,8 @@ def register(app, *, logger, save_entitlement=None, still_active=None, auth_head
             raise HTTPException(status_code=402, detail="Subscribe to this worker (or the Full AI Staff bundle) to put it to work."
                                 if worker != "manager" else "The Office manager is free once you have any AI worker.")
         if worker == "reviews":
-            if status == "on" and not (acct.get("google_review_url") or acct.get("yelp_review_url") or acct.get("facebook_review_url")):
-                raise HTTPException(status_code=400, detail="Add your Google review link in My business first, so happy customers know where to go.")
+            if status == "on" and not (acct.get("google_review_url") or acct.get("trustpilot_review_url") or acct.get("yelp_review_url") or acct.get("facebook_review_url")):
+                raise HTTPException(status_code=400, detail="Add your review link (Google, Trustpilot or Facebook) in My business first, so happy customers know where to go.")
             await B._db("PATCH", f"biz_accounts?owner_id=eq.{user['id']}", {"auto_review": status == "on"})
         elif worker in TOGGLES:
             if worker == "manager" and status == "on" and not acct.get("email"):
