@@ -147,8 +147,8 @@ async def activity(owner_id: str, acct: dict, since: datetime) -> dict:
     rated = await B._db("GET", f"biz_reviews?owner_id=eq.{owner_id}&rated_at=gte.{s}&select=rating,feedback&limit=1000")
     stars = [int(r["rating"]) for r in rated if r.get("rating")]
     unhappy = sum(1 for x in stars if x <= 3)
-    lines = [_p(_n(asked), "review request") + " sent", _p(len(stars), "rating") + " received"
-             + (f", average {sum(stars) / len(stars):.1f} ★" if stars else "")]
+    lines = [f"Asked {_p(_n(asked), 'customer')} for a review",
+             f"{_p(len(stars), 'customer')} rated you" + (f", {sum(stars) / len(stars):.1f} stars on average" if stars else "")]
     needs = [f"{unhappy} unhappy customer{'s' if unhappy != 1 else ''} left private feedback. Reach out today."] if unhappy else []
     ready = bool(acct.get("google_review_url") or acct.get("yelp_review_url") or acct.get("facebook_review_url"))
     if not ready:
