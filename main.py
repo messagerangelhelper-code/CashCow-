@@ -529,6 +529,18 @@ PLANS = {
         "grants": "business",
         "includes": "Everything in All Access, plus the CashCow business app, 800 AnswerPro call minutes and 1,000 texts a month.",
     },
+    # --- CashCow AI Staff: hire one AI worker at a time, or the whole staff (business app, AI Staff tab) ---
+    **{f"ai_{k}": {"label": label, "name": f"CashCow AI Staff — {label}", "amount": cents, "mode": "subscription",
+                   "interval": "month", "app": f"ai_{k}", "includes": inc}
+       for k, label, cents, inc in [
+           ("receptionist", "AI Receptionist", 3900, "AnswerPro with 200 call minutes a month: answers your calls and website chat, books appointments and texts you urgent calls."),
+           ("inbox", "AI Inbox Assistant", 1900, "Puts real customers at the top of your email, so no lead waits."),
+           ("billing", "AI Billing Clerk", 1900, "Unlimited quotes and invoices, with late payments chased for you."),
+           ("reviews", "AI Review Manager", 1900, "Asks every paid customer for a review and sends happy ones to Google."),
+           ("social", "AI Social Media Writer", 1900, "Writes a week of posts for your business from one sentence."),
+           ("bookkeeper", "AI Bookkeeper", 1500, "Reads your receipt photos and sorts them for tax time."),
+           ("bundle", "Full AI Staff bundle", 6900, "All 7 AI workers: receptionist (300 call minutes a month), inbox, billing, reviews, social, bookkeeper and office manager."),
+       ]},
     # --- MyBillPilot Premium (sold separately, returns to the MyBillPilot app) ---
     "mbp_monthly": {
         "label": "Monthly",
@@ -808,6 +820,7 @@ RETURN_URLS = {
     **APP_URLS,
     "scamshield_web": os.environ.get("SCAMSHIELD_WEB_URL", "https://scamshield-app-x89o.onrender.com"),
     "scamguard": os.environ.get("SCAMGUARD_URL", "https://scamguard-global.onrender.com"),
+    "aistaff": os.environ.get("BUSINESS_APP_URL", "https://cashcow-business.onrender.com"),
 }
 # Premium that apps can ask about: each app's own, plus All Access.
 PREMIUM_KEYS = set(APP_URLS) | {"allaccess"}
@@ -816,9 +829,14 @@ PREMIUM_KEYS = set(APP_URLS) | {"allaccess"}
 ALLACCESS_EXCLUDED = {"faceclock", "encompass", "integrityrecords", "fitrendbase"}
 
 
+# AI Staff workers that are whole apps: buying the worker (or the AI Staff bundle) unlocks that app too.
+AI_STAFF_UNLOCKS = {"answerpro": ("ai_receptionist", "ai_bundle"), "leadreplyradar": ("ai_inbox", "ai_bundle")}
+
+
 def unlocks_for(app: str) -> tuple:
     """Purchases that unlock this app: its own, plus All Access unless the app is sold separately."""
-    return (app,) if app in ALLACCESS_EXCLUDED else (app, "allaccess", "business")
+    base = (app,) if app in ALLACCESS_EXCLUDED else (app, "allaccess", "business")
+    return base + AI_STAFF_UNLOCKS.get(app, ())
 
 
 class CheckoutRequest(BaseModel):
@@ -862,6 +880,8 @@ async def create_checkout_session(payload: CheckoutRequest, request: Request):
     grants = plan.get("app") or plan.get("grants") or "cashcow"
     if plan.get("grants") in ("allaccess", "business") and not user:
         raise HTTPException(status_code=401, detail="Sign in to your CashCow account first, so All Access can unlock Premium in every app.")
+    if str(plan.get("app", "")).startswith("ai_") and not user:
+        raise HTTPException(status_code=401, detail="Sign in to the CashCow Business app first, so your AI staff is tied to your account.")
     price_data = {
         "currency": "usd",
         "product_data": {"name": plan["name"], "description": plan_description(plan)},
@@ -2596,7 +2616,8 @@ cashcow_business_video.register(app, logger=logger)
 # AI Staff: one dashboard of AI workers (receptionist, billing, reviews, posts, bookkeeping, morning report) (business_staff.py).
 import business_staff as cashcow_business_staff
 
-cashcow_business_staff.register(app, logger=logger)
+cashcow_business_staff.register(app, logger=logger, save_entitlement=save_entitlement, still_active=_still_active,
+                               auth_headers=_auth_headers, supabase_url=AUTH_SUPABASE_URL)
 
 # All Things Biblical: the Printful shop app inside messengerangelhelper.com (not part of All Access).
 import atb as all_things_biblical

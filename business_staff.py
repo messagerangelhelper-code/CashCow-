@@ -42,9 +42,50 @@ WORKERS = [
 ]
 TOGGLES = {"billing": True, "manager": False, "social": True}      # default when never set
 
+# Monthly prices (cents), matching the ai_ plans in main.py PLANS. The Office manager is free with any worker.
+PRICES = {"receptionist": 3900, "inbox": 1900, "billing": 1900, "reviews": 1900, "social": 1900, "bookkeeper": 1500}
+BUNDLE_PRICE = 6900
+# Other purchases that already include a worker: the bundle, All Access Business, and for the two
+# stand-alone apps their own Premium or All Access.
+ALSO_UNLOCK = {"receptionist": {"allaccess", "answerpro"}, "inbox": {"allaccess", "leadreplyradar"}}
+_own = {}
+
+
+async def owned(user_id: str) -> dict:
+    """Which workers this account has paid for: {worker: True/False}, plus 'bundle' and 'business'."""
+    rows = await B._db("GET", f"cashcow_entitlements?user_id=eq.{user_id}&select=*&order=updated_at.desc&limit=100")
+    active = set()
+    for r in rows:
+        if r.get("app") in active:
+            continue
+        try:
+            ok = await asyncio.to_thread(_own["still_active"], r)
+        except Exception:
+            ok = False
+        if ok:
+            active.add(r.get("app"))
+    all_in = bool(active & {"ai_bundle", "business"})
+    out = {w: all_in or f"ai_{w}" in active or bool(active & ALSO_UNLOCK.get(w, set())) for w in PRICES}
+    out["manager"] = all_in or any(out.values())
+    out["bundle"] = "ai_bundle" in active
+    out["business"] = "business" in active
+    return out
+
+
+async def may_use(user: dict, worker: str) -> bool:
+    """Used by the Business tools to lift free-trial limits for a worker the owner has paid for."""
+    try:
+        return bool((await owned(user["id"])).get(worker))
+    except Exception:
+        return False
+
 
 class StaffAction(BaseModel):
     action: str = Field(..., pattern="^(hire|pause)$")
+
+
+class ConfirmRequest(BaseModel):
+    session_id: str = Field(..., pattern=r"^cs_(test|live)_[A-Za-z0-9]{10,200}$")
 
 
 def _iso(dt: datetime) -> str:
@@ -191,7 +232,8 @@ async def billing_paused_owners() -> set:
     return {r["owner_id"] for r in rows}
 
 
-def register(app, *, logger):
+def register(app, *, logger, save_entitlement=None, still_active=None, auth_headers=None, supabase_url=None):
+    _own.update(save=save_entitlement, still_active=still_active or (lambda r: False))
     on_event = getattr(app, "on_event", None)
     if on_event:
         @on_event("startup")
@@ -206,6 +248,7 @@ def register(app, *, logger):
         act = await activity(user["id"], acct, datetime.now(timezone.utc) - timedelta(days=7))
         states = await _states(user["id"])
         states["reviews"] = "on" if acct.get("auto_review") else "off"
+        own = await owned(user["id"])
         workers = []
         for w in WORKERS:
             a = act.get(w["id"]) or {}
@@ -214,12 +257,16 @@ def register(app, *, logger):
                 link = ANSWERPRO_URL if w["id"] == "receptionist" else LRR_URL
             else:
                 status, link = states.get(w["id"], "on"), ""
+            if not own.get(w["id"]) and w["id"] not in ("receptionist", "inbox"):
+                status = "trial" if w["id"] in ("billing", "reviews", "social", "bookkeeper") else "locked"
             workers.append({**w, "status": status, "ready": bool(a.get("ready")), "link": link,
+                            "owned": bool(own.get(w["id"])), "price": PRICES.get(w["id"], 0), "plan": f"ai_{w['id']}" if w["id"] in PRICES else "",
                             "toggle": w["id"] in ("billing", "reviews", "manager"),
                             "tab": {"billing": "docs", "reviews": "reviews", "social": "posts", "bookkeeper": "receipts"}.get(w["id"], ""),
                             "lines": a.get("lines") or [], "needs": a.get("needs") or []})
         working = sum(1 for w in workers if w["status"] == "on")
-        return {"workers": workers, "working": working, "business": plan["business"],
+        return {"workers": workers, "working": working, "business": plan["business"], "bundle": own.get("bundle"),
+                "bundle_price": BUNDLE_PRICE, "all_in": own.get("bundle") or own.get("business"),
                 "report_email": acct.get("email", ""), "needs": [n for w in workers for n in w["needs"]]}
 
     @app.post("/api/biz/ai-staff/{worker}")
@@ -227,6 +274,9 @@ def register(app, *, logger):
         user = await B.current_user(authorization)
         acct = await B.account_for(user)
         status = "on" if req.action == "hire" else "paused"
+        if status == "on" and worker in ("billing", "reviews", "social", "manager") and not (await owned(user["id"])).get(worker):
+            raise HTTPException(status_code=402, detail="Subscribe to this worker (or the Full AI Staff bundle) to put it to work."
+                                if worker != "manager" else "The Office manager is free once you have any AI worker.")
         if worker == "reviews":
             if status == "on" and not (acct.get("google_review_url") or acct.get("yelp_review_url") or acct.get("facebook_review_url")):
                 raise HTTPException(status_code=400, detail="Add your Google review link in My business first, so happy customers know where to go.")
@@ -241,6 +291,34 @@ def register(app, *, logger):
         else:
             raise HTTPException(status_code=400, detail="That worker is managed in its own app.")
         return {"ok": True, "status": status}
+
+    @app.post("/api/biz/ai-staff/confirm")
+    async def ai_staff_confirm(req: ConfirmRequest, authorization: str = Header(default="")):
+        """After Stripe checkout: saves the AI worker (or bundle) on the account and puts it to work."""
+        import stripe
+        user = await B.current_user(authorization)
+        try:
+            session = await asyncio.to_thread(stripe.checkout.Session.retrieve, req.session_id, expand=["subscription"])
+        except Exception:
+            raise HTTPException(status_code=400, detail="We couldn't find that payment. If you were charged, email hello@cashcowai.online.")
+        meta = session.get("metadata") or {}
+        bought = str(meta.get("app") or "")
+        if not bought.startswith("ai_") or meta.get("user_id") != user["id"]:
+            raise HTTPException(status_code=400, detail="That payment isn't for this account's AI staff.")
+        if not (session.get("status") == "complete" and session.get("payment_status") in ("paid", "no_payment_required")):
+            raise HTTPException(status_code=402, detail="That payment hasn't gone through yet.")
+        if _own.get("save"):
+            await _own["save"](user["id"], bought, meta.get("plan", ""), session)
+        worker = bought[3:]
+        hire = [w for w in ("billing", "social", "manager") if worker in (w, "bundle")] or (["manager"] if worker in PRICES else [])
+        if "manager" not in hire:
+            hire.append("manager")
+        for w in hire:
+            await B._db("POST", "biz_ai_staff?on_conflict=owner_id,worker",
+                        {"owner_id": user["id"], "worker": w, "status": "on", "updated_at": datetime.now(timezone.utc).isoformat()},
+                        prefer="resolution=merge-duplicates")
+        name = "Full AI Staff" if worker == "bundle" else next((w["title"] for w in WORKERS if w["id"] == worker), "AI worker")
+        return {"ok": True, "worker": worker, "name": name}
 
     @app.post("/api/biz/ai-staff-report/test")
     async def ai_staff_report_test(request: Request, authorization: str = Header(default="")):

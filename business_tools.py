@@ -40,6 +40,11 @@ async def _plan_ok(user: dict, what: str, count_path: str) -> None:
     plan = await B.plan_of(user)
     if plan["business"]:
         return
+    worker = {"reviews": "reviews", "posts": "social", "receipts": "bookkeeper"}.get(what)
+    if worker:
+        import business_staff
+        if await business_staff.may_use(user, worker):        # paid for this AI worker on its own
+            return
     used = len(await B._db("GET", count_path))
     if used >= TRIAL[what]:
         raise HTTPException(status_code=402, detail="That's the end of the free trial for this tool. Upgrade to All Access Business to keep going.")

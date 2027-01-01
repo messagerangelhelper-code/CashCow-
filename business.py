@@ -395,6 +395,10 @@ def register(app, *, account_user, auth_headers, supabase_url, logger, send_emai
         user = await current_user(authorization)
         plan = await plan_of(user)
         if not plan["business"]:
+            import business_staff
+            if await business_staff.may_use(user, "billing"):        # paid for the AI Billing clerk
+                plan = {"business": True}
+        if not plan["business"]:
             used = len(await _db("GET", f"biz_documents?owner_id=eq.{user['id']}&select=id&limit=100"))
             if used >= TRIAL_DOCS:
                 raise HTTPException(status_code=402, detail="Your free quotes and invoices are used up. Upgrade to All Access Business to keep going.")

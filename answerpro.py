@@ -258,10 +258,11 @@ async def current_user(authorization: str) -> dict:
 
 # ---------------------------------------------------------------- plan minutes
 # Monthly AnswerPro call minutes per plan (about $0.08 a minute to run: Twilio call + speech + AI).
-PLAN_MINUTES = {"biz_starter": 300, "biz_pro": 500, "biz_plus": 800}
+PLAN_MINUTES = {"biz_starter": 300, "biz_pro": 500, "biz_plus": 800, "ai_receptionist": 200, "ai_bundle": 300}
 ALLACCESS_MINUTES = 40
 TRIAL_MINUTES = 10
-PLAN_NAMES = {"biz_starter": "Business Starter", "biz_pro": "Business Pro", "biz_plus": "Business Plus"}
+PLAN_NAMES = {"biz_starter": "Business Starter", "biz_pro": "Business Pro", "biz_plus": "Business Plus",
+              "ai_receptionist": "AI Receptionist", "ai_bundle": "Full AI Staff"}
 
 
 async def plan_for_owner(owner_id: str) -> dict:
