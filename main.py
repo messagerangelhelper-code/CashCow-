@@ -2593,6 +2593,11 @@ import business_video as cashcow_business_video
 
 cashcow_business_video.register(app, logger=logger)
 
+# AI Staff: one dashboard of AI workers (receptionist, billing, reviews, posts, bookkeeping, morning report) (business_staff.py).
+import business_staff as cashcow_business_staff
+
+cashcow_business_staff.register(app, logger=logger)
+
 # All Things Biblical: the Printful shop app inside messengerangelhelper.com (not part of All Access).
 import atb as all_things_biblical
 

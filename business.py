@@ -187,7 +187,14 @@ async def reminder_loop():
         try:
             today = date.today().isoformat()
             rows = await _db("GET", f"biz_documents?kind=eq.invoice&status=eq.sent&due_date=lt.{today}&reminders=lt.3&select=*&limit=50")
+            try:
+                import business_staff
+                paused = await business_staff.billing_paused_owners()      # Billing clerk paused in AI Staff
+            except Exception:
+                paused = set()
             for doc in rows:
+                if doc["owner_id"] in paused:
+                    continue
                 last = doc.get("last_reminder_at")
                 if last and datetime.now(timezone.utc) - datetime.fromisoformat(last.replace("Z", "+00:00")) < timedelta(days=3):
                     continue
